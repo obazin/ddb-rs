@@ -172,6 +172,41 @@ fn read_line<'buffer>(
         .map_err(|error| format!("cannot read the duckdb CLI's output: {error}"))
 }
 
+/// How the reading of the CLI's output ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Reading {
+    /// At the end of the output, which held whole results.
+    Ended,
+    /// At the row limit, with rows still to come.
+    LimitReached,
+    /// On output that cannot be read: the message says why.
+    Failed(String),
+}
+
+/// Reads the CLI's output into `parser` until it ends, the row limit stops
+/// it, or a line cannot be read. Returning closes `stdout`, so a CLI still
+/// writing learns that nothing reads it before it is killed.
+fn read_output(stdout: ChildStdout, parser: &mut OutputParser) -> Reading {
+    let mut reader = BufReader::new(stdout);
+    let mut buffer = Vec::new();
+    loop {
+        let line = match read_line(&mut reader, &mut buffer) {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                return parser
+                    .end()
+                    .map_or_else(Reading::Failed, |()| Reading::Ended);
+            }
+            Err(error) => return Reading::Failed(error),
+        };
+        match parser.feed_line(line) {
+            Ok(Flow::Continue) => {}
+            Ok(Flow::LimitReached) => return Reading::LimitReached,
+            Err(error) => return Reading::Failed(error),
+        }
+    }
+}
+
 /// The CLI's error message: its first [`MAX_MESSAGE_BYTES`], ending in `…`
 /// when there was more. The rest is read and dropped, so the CLI never waits
 /// on a full pipe. Read as bytes: one that is not UTF-8 costs a character of
@@ -256,37 +291,8 @@ impl RunningQuery {
     /// process.
     pub fn finish(self) -> Result<QueryOutput, QueryError> {
         let mut parser = OutputParser::new(self.row_limit);
-        let mut output_error = None;
-        let mut reached_limit = false;
-        let mut reader = BufReader::new(self.stdout);
-        let mut buffer = Vec::new();
-        loop {
-            let line = match read_line(&mut reader, &mut buffer) {
-                Ok(Some(line)) => line,
-                Ok(None) => {
-                    output_error = parser.end().err();
-                    break;
-                }
-                Err(error) => {
-                    output_error = Some(error);
-                    break;
-                }
-            };
-            match parser.feed_line(line) {
-                Ok(Flow::Continue) => {}
-                Ok(Flow::LimitReached) => {
-                    reached_limit = true;
-                    break;
-                }
-                Err(error) => {
-                    output_error = Some(error);
-                    break;
-                }
-            }
-        }
-        // Closed now: a CLI still writing learns that nothing reads it.
-        drop(reader);
-        if reached_limit || output_error.is_some() {
+        let reading = read_output(self.stdout, &mut parser);
+        if reading != Reading::Ended {
             let _ = lock(&self.child).kill();
         }
         let status = wait_for(&self.child);
@@ -297,7 +303,7 @@ impl RunningQuery {
         // Before the exit status: reading stopped here and killed the process,
         // so its status says nothing about the query. The kill writes nothing
         // to stderr: a message there is the CLI's own, and explains the output.
-        if let Some(error) = output_error {
+        if let Reading::Failed(error) = reading {
             let message = stderr.trim();
             return Err(if message.is_empty() {
                 QueryError::Output(error)
@@ -305,7 +311,7 @@ impl RunningQuery {
                 QueryError::Database(message.to_string())
             });
         }
-        if reached_limit {
+        if reading == Reading::LimitReached {
             return Ok(parser.finish());
         }
         let succeeded = status.map(|status| status.success()).unwrap_or(false);
