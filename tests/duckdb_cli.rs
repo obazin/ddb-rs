@@ -425,3 +425,28 @@ fn a_long_error_message_is_cut() {
         other => panic!("expected a database error, got {other:?}"),
     }
 }
+
+#[test]
+fn a_json_column_holding_newlines_does_not_fail_its_result() {
+    let fixture = fixture();
+    let output = cli(&fixture)
+        .run(
+            "SELECT ('{' || chr(10) || '  \"a\": [1,' || chr(10) || '    2]}')::JSON AS j, 7 AS n \
+             UNION ALL SELECT '{}'::JSON, 8",
+            usize::MAX,
+        )
+        .unwrap();
+    assert_eq!(
+        output.result_sets[0].rows,
+        [
+            vec![
+                Cell::Nested(serde_json::json!({"a": [1, 2]})),
+                Cell::Number("7".into())
+            ],
+            vec![
+                Cell::Nested(serde_json::json!({})),
+                Cell::Number("8".into())
+            ],
+        ]
+    );
+}

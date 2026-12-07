@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::query_output::{Flow, OutputParser, QueryOutput};
+use crate::query_output::{Flow, MAX_ROW_BYTES, OutputParser, QueryOutput};
 
 /// Why a query gave no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,9 +140,6 @@ impl DuckdbCli {
     }
 }
 
-/// The longest line of output ddb-rs reads: one row, as the CLI prints it.
-/// A longer one fails the query rather than being held whole in memory.
-const MAX_ROW_BYTES: usize = 16 << 20;
 /// The most of the CLI's error message ddb-rs keeps.
 const MAX_MESSAGE_BYTES: usize = 64 << 10;
 
@@ -266,7 +263,10 @@ impl RunningQuery {
         loop {
             let line = match read_line(&mut reader, &mut buffer) {
                 Ok(Some(line)) => line,
-                Ok(None) => break,
+                Ok(None) => {
+                    output_error = parser.end().err();
+                    break;
+                }
                 Err(error) => {
                     output_error = Some(error);
                     break;

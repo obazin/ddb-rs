@@ -2,8 +2,10 @@
 //!
 //! The CLI prints each statement's result as a JSON array with one row object
 //! per line: `[{"a":1},` … `{"a":2}]`, or `[]` when it has no rows. A string
-//! escapes its newlines, so a row never spans lines, and the parser reads the
-//! output line by line: it can stop at a row limit without reading the rest.
+//! escapes its newlines, but a JSON column prints as it was stored, newlines
+//! included, so a row can span lines: the parser reads the output line by
+//! line, joins a row's lines until its object closes, and can stop at a row
+//! limit without reading the rest.
 //! A row object can repeat a key (`SELECT 1 AS a, 2 AS a`), so a row is read as
 //! an ordered list of pairs rather than a map. A DOUBLE or FLOAT that is not
 //! finite prints bare as `NaN`, `Infinity` or `-Infinity`, and a JSON column
@@ -107,6 +109,10 @@ pub enum Flow {
     LimitReached,
 }
 
+/// The longest row ddb-rs reads, as the CLI prints it, over one line or
+/// several: past it the query fails rather than hold the row in memory.
+pub const MAX_ROW_BYTES: usize = 16 << 20;
+
 /// Builds a [`QueryOutput`] from the CLI's output, one line at a time.
 #[derive(Debug)]
 pub struct OutputParser {
@@ -114,6 +120,10 @@ pub struct OutputParser {
     row_limit: usize,
     /// A result set is open: its closing `]` has not been read yet.
     inside_result: bool,
+    /// The lines read so far of a row a JSON column spreads over several.
+    row: String,
+    /// Where the reading of the current row stands.
+    scanner: JsonScanner,
 }
 
 impl OutputParser {
@@ -122,6 +132,8 @@ impl OutputParser {
             output: QueryOutput::default(),
             row_limit,
             inside_result: false,
+            row: String::new(),
+            scanner: JsonScanner::default(),
         }
     }
 
@@ -132,9 +144,9 @@ impl OutputParser {
         }
         let mut rest = line;
         if !self.inside_result {
-            rest = rest.strip_prefix('[').ok_or_else(|| {
-                format!("unexpected output from the duckdb CLI: {}", excerpt(line))
-            })?;
+            rest = rest
+                .strip_prefix('[')
+                .ok_or_else(|| unexpected_output(line))?;
             self.output.result_sets.push(ResultSet::default());
             self.inside_result = true;
             if rest == "]" {
@@ -142,13 +154,80 @@ impl OutputParser {
                 return Ok(Flow::Continue);
             }
         }
-        let row_text = if let Some(row_text) = rest.strip_suffix(']') {
-            self.inside_result = false;
-            row_text
+        self.read_row_line(rest)
+    }
+
+    /// Reads `piece`, a row or one of the lines a JSON column spreads it
+    /// over. Once the row's object closes, the row is added, and what
+    /// follows it says whether the result goes on (`,`) or ends (`]`).
+    fn read_row_line(&mut self, piece: &str) -> Result<Flow, String> {
+        let starting = self.row.is_empty();
+        if starting {
+            if !piece.trim_start().starts_with('{') {
+                return Err(unexpected_output(piece));
+            }
+            // A row past the limit is not read at all, over however many lines.
+            let full = self
+                .output
+                .result_sets
+                .last()
+                .is_some_and(|result_set| result_set.rows.len() == self.row_limit);
+            if full {
+                self.output.truncated = true;
+                return Ok(Flow::LimitReached);
+            }
+        }
+        let end = self.row_end(piece);
+        let taken = end.unwrap_or(piece.len());
+        let length = if starting {
+            taken
         } else {
-            rest.strip_suffix(',').unwrap_or(rest)
+            self.row.len() + 1 + taken
         };
-        self.add_row(row_text)
+        if length > MAX_ROW_BYTES {
+            return Err(row_too_long());
+        }
+        let Some(end) = end else {
+            if !starting {
+                self.row.push('\n');
+            }
+            self.row.push_str(piece);
+            return Ok(Flow::Continue);
+        };
+        match piece[end..].trim() {
+            "]" => self.inside_result = false,
+            "," | "" => {}
+            _ => return Err(unexpected_output(piece)),
+        }
+        self.scanner = JsonScanner::default();
+        if starting {
+            return self.add_row(&piece[..end]);
+        }
+        let mut row = std::mem::take(&mut self.row);
+        row.reserve_exact(1 + end);
+        row.push('\n');
+        row.push_str(&piece[..end]);
+        self.add_row(&row)
+    }
+
+    /// Where in `piece` the current row's object closes, past its `}`, if it
+    /// does in this line.
+    fn row_end(&mut self, piece: &str) -> Option<usize> {
+        piece.char_indices().find_map(|(offset, character)| {
+            self.scanner.read(character);
+            let closed = character == '}' && self.scanner.depth == 0;
+            closed.then_some(offset + 1)
+        })
+    }
+
+    /// Checks, at the end of the output, that it did not stop inside a row
+    /// or a result: a CLI that ends early does not leave a partial result
+    /// passing for a whole one.
+    pub fn end(&self) -> Result<(), String> {
+        if !self.row.is_empty() || self.inside_result {
+            return Err("the duckdb CLI's output stopped inside a result".to_string());
+        }
+        Ok(())
     }
 
     fn add_row(&mut self, row_text: &str) -> Result<Flow, String> {
@@ -158,10 +237,6 @@ impl OutputParser {
                 excerpt(row_text)
             )
         })?;
-        if result_set.rows.len() == self.row_limit {
-            self.output.truncated = true;
-            return Ok(Flow::LimitReached);
-        }
         let (json, non_finite) = strict_json(row_text);
         let pairs: RowPairs = serde_json::from_str(&json).map_err(|error| {
             format!(
@@ -379,6 +454,17 @@ impl<'de> Deserialize<'de> for RowPairs {
     }
 }
 
+fn unexpected_output(line: &str) -> String {
+    format!("unexpected output from the duckdb CLI: {}", excerpt(line))
+}
+
+fn row_too_long() -> String {
+    format!(
+        "a row of the result is longer than the {} MiB ddb-rs reads: select fewer or shorter columns",
+        MAX_ROW_BYTES >> 20
+    )
+}
+
 /// Characters of a line an error message quotes: enough to recognise it,
 /// however long the line.
 const EXCERPT_CHARACTERS: usize = 200;
@@ -397,6 +483,7 @@ pub fn parse_output(text: &str) -> Result<QueryOutput, String> {
     for line in text.lines() {
         parser.feed_line(line)?;
     }
+    parser.end()?;
     Ok(parser.finish())
 }
 
@@ -545,6 +632,78 @@ mod tests {
             "{} characters",
             message.len()
         );
+    }
+
+    #[test]
+    fn a_row_a_json_column_spreads_over_lines_reads_whole() {
+        let output =
+            parse_output("[{\"j\":{\n  \"a\": [1,\n    2]},\"n\":7},\n{\"j\":{},\"n\":8}]\n")
+                .unwrap();
+        let result_set = &output.result_sets[0];
+        assert_eq!(result_set.columns, ["j", "n"]);
+        assert_eq!(
+            result_set.rows,
+            [
+                vec![
+                    Cell::Nested(serde_json::json!({"a": [1, 2]})),
+                    Cell::Number("7".into())
+                ],
+                vec![
+                    Cell::Nested(serde_json::json!({})),
+                    Cell::Number("8".into())
+                ],
+            ]
+        );
+        let output = parse_output("[{\"j\":[1,\r\n]}]\n").unwrap();
+        assert_eq!(
+            output.result_sets[0].rows[0],
+            [Cell::Nested(serde_json::json!([1]))]
+        );
+    }
+
+    #[test]
+    fn a_row_the_output_never_finishes_is_an_error() {
+        assert!(parse_output("[{\"j\":{\n").is_err());
+        assert!(parse_output("[{\"j\":{\n\"a\": 1\n").is_err());
+        assert!(parse_output("[{\"a\":1},\n").is_err());
+    }
+
+    #[test]
+    fn a_row_over_lines_longer_than_ddb_rs_reads_is_an_error() {
+        let mut parser = OutputParser::new(usize::MAX);
+        parser.feed_line("[{\"j\":[").unwrap();
+        let piece = format!("\"{}\",", "a".repeat(1 << 20));
+        let refused = (0..17).find_map(|_| parser.feed_line(&piece).err());
+        assert!(
+            refused.is_some_and(|message| message.contains("16 MiB")),
+            "a row of 17 MiB was read"
+        );
+    }
+
+    #[test]
+    fn a_row_over_lines_of_exactly_the_longest_length_still_reads() {
+        // `{"j":` then `"a…a"}`, joined by a newline: MAX_ROW_BYTES in all.
+        let tail = MAX_ROW_BYTES - "{\"j\":".len() - 1 - "\"\"}".len();
+        for (length, reads) in [(tail, true), (tail + 1, false)] {
+            let mut parser = OutputParser::new(usize::MAX);
+            parser.feed_line("[{\"j\":").unwrap();
+            let closing = format!("\"{}\"}}]", "a".repeat(length));
+            assert_eq!(parser.feed_line(&closing).is_ok(), reads, "{length}");
+        }
+        // A row still open after a first line of exactly that length.
+        let open = format!("{{\"j\":[{}", " ".repeat(MAX_ROW_BYTES - "{\"j\":[".len()));
+        for (line, reads) in [(open.clone(), true), (format!("{open} "), false)] {
+            let mut parser = OutputParser::new(usize::MAX);
+            assert_eq!(parser.feed_line(&format!("[{line}")).is_ok(), reads);
+        }
+    }
+
+    #[test]
+    fn the_row_limit_stops_before_a_row_over_lines_is_read() {
+        let mut parser = OutputParser::new(1);
+        parser.feed_line("[{\"a\":1},").unwrap();
+        assert_eq!(parser.feed_line("{\"a\":{"), Ok(Flow::LimitReached));
+        assert!(parser.finish().truncated);
     }
 
     #[test]
