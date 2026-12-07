@@ -5,10 +5,11 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 
 use super::{render_error, render_waiting};
 use crate::application::{Application, Focus, Loadable};
+use crate::catalog::{Column, Relation, RelationDetails};
 use crate::format;
 use crate::runner::Slot;
 use crate::theme;
@@ -35,6 +36,49 @@ pub fn render(frame: &mut Frame, area: Rect, application: &Application) {
         }
     };
 
+    let notes = notes(relation, details);
+    let definition_lines = highlight_sql(relation.definition.as_deref().unwrap_or_default());
+    let definition_height = (definition_lines.len() as u16 + 2)
+        .min(area.height / 3)
+        .max(3);
+    let notes_height = if notes.is_empty() {
+        0
+    } else {
+        notes.len() as u16 + 1
+    };
+    let [columns_area, notes_area, definition_area] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(notes_height.min(area.height / 4)),
+        Constraint::Length(definition_height),
+    ])
+    .areas(area);
+
+    let table = columns_table(details, application.focus == Focus::Main);
+    let mut state = TableState::default().with_selected(Some(application.schema_selected));
+    frame.render_stateful_widget(table, columns_area, &mut state);
+
+    if !notes.is_empty() {
+        let block = Block::new()
+            .borders(Borders::TOP)
+            .border_style(theme::faint());
+        frame.render_widget(Paragraph::new(notes).block(block), notes_area);
+    }
+
+    let block = Block::new()
+        .borders(Borders::TOP)
+        .border_style(theme::faint())
+        .title(Span::styled(" definition ", theme::muted()));
+    frame.render_widget(
+        Paragraph::new(definition_lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        definition_area,
+    );
+}
+
+/// The lines under the columns: the relation's comment, its constraints and
+/// its indexes.
+fn notes(relation: &Relation, details: &RelationDetails) -> Vec<Line<'static>> {
     let mut notes: Vec<Line> = Vec::new();
     if let Some(comment) = &relation.comment {
         notes.push(Line::styled(
@@ -70,24 +114,12 @@ pub fn render(frame: &mut Frame, area: Rect, application: &Application) {
             ),
         ]));
     }
+    notes
+}
 
-    let definition = relation.definition.clone().unwrap_or_default();
-    let definition_lines = highlight_sql(&definition);
-    let definition_height = (definition_lines.len() as u16 + 2)
-        .min(area.height / 3)
-        .max(3);
-    let notes_height = if notes.is_empty() {
-        0
-    } else {
-        notes.len() as u16 + 1
-    };
-    let [columns_area, notes_area, definition_area] = Layout::vertical([
-        Constraint::Fill(1),
-        Constraint::Length(notes_height.min(area.height / 4)),
-        Constraint::Length(definition_height),
-    ])
-    .areas(area);
-
+/// The table of columns: primary key mark, position, name, type, nullability,
+/// default and comment.
+fn columns_table(details: &RelationDetails, focused: bool) -> Table<'static> {
     let name_width = details
         .columns
         .iter()
@@ -112,44 +144,15 @@ pub fn render(frame: &mut Frame, area: Rect, application: &Application) {
     )
     .style(Style::new().bg(theme::SURFACE_RAISED))
     .bottom_margin(1);
-    let rows = details
+    let rows: Vec<Row> = details
         .columns
         .iter()
         .enumerate()
         .map(|(position, column)| {
-            let key = if details.is_primary_key(&column.name) {
-                "◆"
-            } else {
-                ""
-            };
-            let type_style = if format::is_numeric_type(&column.data_type) {
-                Style::new().fg(theme::NUMBER)
-            } else {
-                Style::new().fg(theme::NESTED)
-            };
-            Row::new(vec![
-                Cell::from(Span::styled(key, Style::new().fg(theme::ACCENT))),
-                Cell::from(
-                    Line::styled((position + 1).to_string(), theme::faint()).right_aligned(),
-                ),
-                Cell::from(Span::styled(column.name.clone(), theme::bold())),
-                Cell::from(Span::styled(column.data_type.to_lowercase(), type_style)),
-                Cell::from(if column.nullable {
-                    Span::styled("yes", theme::faint())
-                } else {
-                    Span::styled("not null", Style::new().fg(theme::KEY))
-                }),
-                Cell::from(Span::styled(
-                    column.default.clone().unwrap_or_default(),
-                    theme::muted(),
-                )),
-                Cell::from(Span::styled(
-                    column.comment.clone().unwrap_or_default(),
-                    theme::muted().add_modifier(Modifier::ITALIC),
-                )),
-            ])
-        });
-    let table = Table::new(
+            column_row(position, column, details.is_primary_key(&column.name))
+        })
+        .collect();
+    Table::new(
         rows,
         [
             Constraint::Length(1),
@@ -163,31 +166,39 @@ pub fn render(frame: &mut Frame, area: Rect, application: &Application) {
     )
     .header(header)
     .column_spacing(2)
-    .row_highlight_style(if application.focus == Focus::Main {
+    .row_highlight_style(if focused {
         Style::new().bg(theme::SELECTION)
     } else {
         Style::new()
-    });
-    let mut state = TableState::default().with_selected(Some(application.schema_selected));
-    frame.render_stateful_widget(table, columns_area, &mut state);
+    })
+}
 
-    if !notes.is_empty() {
-        let block = ratatui::widgets::Block::new()
-            .borders(ratatui::widgets::Borders::TOP)
-            .border_style(theme::faint());
-        frame.render_widget(Paragraph::new(notes).block(block), notes_area);
-    }
-
-    let block = ratatui::widgets::Block::new()
-        .borders(ratatui::widgets::Borders::TOP)
-        .border_style(theme::faint())
-        .title(Span::styled(" definition ", theme::muted()));
-    frame.render_widget(
-        Paragraph::new(definition_lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        definition_area,
-    );
+fn column_row(position: usize, column: &Column, primary_key: bool) -> Row<'static> {
+    let key = if primary_key { "◆" } else { "" };
+    let type_style = if format::is_numeric_type(&column.data_type) {
+        Style::new().fg(theme::NUMBER)
+    } else {
+        Style::new().fg(theme::NESTED)
+    };
+    Row::new(vec![
+        Cell::from(Span::styled(key, Style::new().fg(theme::ACCENT))),
+        Cell::from(Line::styled((position + 1).to_string(), theme::faint()).right_aligned()),
+        Cell::from(Span::styled(column.name.clone(), theme::bold())),
+        Cell::from(Span::styled(column.data_type.to_lowercase(), type_style)),
+        Cell::from(if column.nullable {
+            Span::styled("yes", theme::faint())
+        } else {
+            Span::styled("not null", Style::new().fg(theme::KEY))
+        }),
+        Cell::from(Span::styled(
+            column.default.clone().unwrap_or_default(),
+            theme::muted(),
+        )),
+        Cell::from(Span::styled(
+            column.comment.clone().unwrap_or_default(),
+            theme::muted().add_modifier(Modifier::ITALIC),
+        )),
+    ])
 }
 
 const KEYWORDS: &[&str] = &[
@@ -244,7 +255,6 @@ const KEYWORDS: &[&str] = &[
     "STORED",
     "COLLATE",
     "TEMPORARY",
-    "OR",
     "REPLACE",
     "IF",
     "EXISTS",

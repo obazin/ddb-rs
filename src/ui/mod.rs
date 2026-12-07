@@ -184,7 +184,23 @@ fn render_header(frame: &mut Frame, area: Rect, application: &Application) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, application: &Application) {
-    let hints: &[(&str, &str)] = if application.popup.is_some() {
+    let mut spans = vec![Span::raw(" ")];
+    for (key, action) in key_hints(application) {
+        spans.push(Span::styled(*key, theme::key()));
+        spans.push(Span::styled(format!(" {action}   "), theme::muted()));
+    }
+    let style = Style::new().bg(theme::SURFACE);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
+
+    if let Some(status) = status_line(application, area.width as usize) {
+        frame.render_widget(Paragraph::new(status.right_aligned()), area);
+    }
+}
+
+/// The keys the footer offers for what has the keys now: a popup, the
+/// filter, or the focused panel and its tab.
+fn key_hints(application: &Application) -> &'static [(&'static str, &'static str)] {
+    if application.popup.is_some() {
         &[("↑↓", "scroll"), ("esc", "close")]
     } else if application.filtering {
         &[
@@ -238,16 +254,13 @@ fn render_footer(frame: &mut Frame, area: Rect, application: &Application) {
                 ("?", "help"),
             ],
         }
-    };
-    let mut spans = vec![Span::raw(" ")];
-    for (key, action) in hints {
-        spans.push(Span::styled(*key, theme::key()));
-        spans.push(Span::styled(format!(" {action}   "), theme::muted()));
     }
-    let style = Style::new().bg(theme::SURFACE);
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
+}
 
-    let status = if application.any_running() {
+/// The footer's right side: a spinner while a query runs, otherwise the last
+/// status, cut to half of the footer's `width`.
+fn status_line(application: &Application, width: usize) -> Option<Line<'static>> {
+    if application.any_running() {
         Some(Line::from(vec![
             Span::styled(spinner(application), Style::new().fg(theme::ACCENT)),
             Span::styled(" working ", theme::muted()),
@@ -258,12 +271,9 @@ fn render_footer(frame: &mut Frame, area: Rect, application: &Application) {
                 StatusKind::Information => theme::muted(),
                 StatusKind::Error => theme::error(),
             };
-            let width = (area.width as usize / 2).max(10);
+            let width = (width / 2).max(10);
             Line::styled(format!("{} ", format::truncate(&status.text, width)), style)
         })
-    };
-    if let Some(status) = status {
-        frame.render_widget(Paragraph::new(status.right_aligned()), area);
     }
 }
 

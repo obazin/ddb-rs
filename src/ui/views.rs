@@ -81,35 +81,7 @@ pub fn render_summary(
     let focused = application.focus == Focus::Main;
     match &mut application.summary {
         Loadable::Idle => {
-            render_centered(
-                frame,
-                area,
-                vec![
-                    Line::from(vec![
-                        Span::styled(
-                            "SUMMARIZE ",
-                            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(name, theme::bold()),
-                    ]),
-                    Line::default(),
-                    Line::styled(
-                        format!("Reads every row{estimate} for each column's minimum, maximum,"),
-                        theme::muted(),
-                    ),
-                    Line::styled(
-                        "distinct values, nulls, average, deviation and quartiles.",
-                        theme::muted(),
-                    ),
-                    Line::default(),
-                    Line::from(vec![
-                        Span::styled("⏎", theme::key()),
-                        Span::styled(" run    ", theme::muted()),
-                        Span::styled("esc", theme::key()),
-                        Span::styled(" cancels while it runs", theme::muted()),
-                    ]),
-                ],
-            );
+            render_centered(frame, area, summary_invitation(name, &estimate));
             None
         }
         Loadable::Loading => {
@@ -144,49 +116,10 @@ pub fn render_query(frame: &mut Frame, area: Rect, application: &mut Application
     let [editor_area, results_area] =
         Layout::vertical([Constraint::Length(editor_height), Constraint::Fill(1)]).areas(area);
 
-    let editor_focused = application.focus == Focus::Editor;
-    let editor_block = panel(editor_focused)
-        .title(Span::styled(" SQL ", theme::title(editor_focused)))
-        .title(
-            Line::from(vec![
-                Span::styled(" F5", theme::key()),
-                Span::styled(" run ", theme::muted()),
-            ])
-            .right_aligned(),
-        );
-    let editor = &mut application.query.editor;
-    editor.set_block(editor_block);
-    editor.set_cursor_style(if editor_focused {
-        Style::new().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::new()
-    });
-    frame.render_widget(&*editor, editor_area);
+    render_editor(frame, editor_area, application);
 
     let results_focused = application.focus == Focus::Main;
-    let summary = match (&application.query.result, application.query.elapsed) {
-        (Loadable::Ready(grid), Some(elapsed)) => {
-            let mut text = format!(
-                "{} rows · {}",
-                format::grouped_count(grid.rows.len() as u64),
-                format::duration(elapsed)
-            );
-            if application.query.truncated {
-                text.push_str(&format!(
-                    " · stopped at {} rows",
-                    format::grouped_count(application.settings().row_limit as u64)
-                ));
-            }
-            if application.query.result_count > 1 {
-                text.push_str(&format!(
-                    " · last of {} results",
-                    application.query.result_count
-                ));
-            }
-            text
-        }
-        _ => String::new(),
-    };
+    let summary = result_caption(application);
     let mut results_block = panel(results_focused)
         .title(Span::styled(" Results ", theme::title(results_focused)))
         .title(Line::styled(format!("{summary} "), theme::muted()).right_aligned());
@@ -228,4 +161,80 @@ pub fn render_query(frame: &mut Frame, area: Rect, application: &mut Application
         }
     }
     frame.render_widget(results_block, results_area);
+}
+
+/// What the Summary tab shows before it runs: what SUMMARIZE reads, and how
+/// to start it.
+fn summary_invitation(name: String, estimate: &str) -> Vec<Line<'static>> {
+    vec![
+        Line::from(vec![
+            Span::styled(
+                "SUMMARIZE ",
+                Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(name, theme::bold()),
+        ]),
+        Line::default(),
+        Line::styled(
+            format!("Reads every row{estimate} for each column's minimum, maximum,"),
+            theme::muted(),
+        ),
+        Line::styled(
+            "distinct values, nulls, average, deviation and quartiles.",
+            theme::muted(),
+        ),
+        Line::default(),
+        Line::from(vec![
+            Span::styled("⏎", theme::key()),
+            Span::styled(" run    ", theme::muted()),
+            Span::styled("esc", theme::key()),
+            Span::styled(" cancels while it runs", theme::muted()),
+        ]),
+    ]
+}
+
+/// The SQL editor in its panel; its cursor shows while it has the focus.
+fn render_editor(frame: &mut Frame, area: Rect, application: &mut Application) {
+    let focused = application.focus == Focus::Editor;
+    let block = panel(focused)
+        .title(Span::styled(" SQL ", theme::title(focused)))
+        .title(
+            Line::from(vec![
+                Span::styled(" F5", theme::key()),
+                Span::styled(" run ", theme::muted()),
+            ])
+            .right_aligned(),
+        );
+    let editor = &mut application.query.editor;
+    editor.set_block(block);
+    editor.set_cursor_style(if focused {
+        Style::new().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::new()
+    });
+    frame.render_widget(&*editor, area);
+}
+
+/// The results panel's caption: rows, time, and whether the row limit or a
+/// later statement cut the result.
+fn result_caption(application: &Application) -> String {
+    let query = &application.query;
+    let (Loadable::Ready(grid), Some(elapsed)) = (&query.result, query.elapsed) else {
+        return String::new();
+    };
+    let mut text = format!(
+        "{} rows · {}",
+        format::grouped_count(grid.rows.len() as u64),
+        format::duration(elapsed)
+    );
+    if query.truncated {
+        text.push_str(&format!(
+            " · stopped at {} rows",
+            format::grouped_count(application.settings().row_limit as u64)
+        ));
+    }
+    if query.result_count > 1 {
+        text.push_str(&format!(" · last of {} results", query.result_count));
+    }
+    text
 }

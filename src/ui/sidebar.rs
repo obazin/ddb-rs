@@ -61,7 +61,23 @@ pub fn render(frame: &mut Frame, area: Rect, application: &Application) {
         return;
     }
 
-    let width = list_area.width as usize;
+    let (items, selected_line) = relation_items(application, list_area.width as usize, focused);
+    let mut state = ListState::default().with_selected(Some(selected_line));
+    let highlight = Style::new().bg(theme::SELECTION);
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(highlight),
+        list_area,
+        &mut state,
+    );
+}
+
+/// The visible relations as list items, under a heading for each schema, and
+/// the line the sidebar's cursor is on.
+fn relation_items(
+    application: &Application,
+    width: usize,
+    focused: bool,
+) -> (Vec<ListItem<'static>>, usize) {
     let needle = application.filter.to_lowercase();
     let mut items = Vec::new();
     let mut selected_line = 0;
@@ -72,13 +88,7 @@ pub fn render(frame: &mut Frame, area: Rect, application: &Application) {
             if previous_schema.is_some() {
                 items.push(ListItem::new(Line::default()));
             }
-            items.push(ListItem::new(Line::from(vec![
-                Span::styled(" ▾ ", theme::faint()),
-                Span::styled(
-                    relation.name.schema.clone(),
-                    theme::muted().add_modifier(Modifier::BOLD),
-                ),
-            ])));
+            items.push(ListItem::new(schema_heading(&relation.name.schema)));
             previous_schema = Some(relation.name.schema.as_str());
         }
         let selected = position == application.sidebar_selected;
@@ -94,14 +104,18 @@ pub fn render(frame: &mut Frame, area: Rect, application: &Application) {
             showing,
         )));
     }
+    (items, selected_line)
+}
 
-    let mut state = ListState::default().with_selected(Some(selected_line));
-    let highlight = Style::new().bg(theme::SELECTION);
-    frame.render_stateful_widget(
-        List::new(items).highlight_style(highlight),
-        list_area,
-        &mut state,
-    );
+/// `▾ schema`, over the schema's relations.
+fn schema_heading(schema: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(" ▾ ", theme::faint()),
+        Span::styled(
+            schema.to_string(),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
+    ])
 }
 
 /// `▌ ▦ name ········ 1.2k`: the bar marks the cursor, the icon the kind,

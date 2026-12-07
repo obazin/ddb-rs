@@ -127,65 +127,11 @@ fn render_help(frame: &mut Frame) {
 fn render_row(frame: &mut Frame, title: &str, fields: &[Field], scroll: u16) {
     let screen = frame.area();
     let width = (screen.width * 4 / 5).min(screen.width.saturating_sub(4));
-    let inner_width = width.saturating_sub(2);
-
-    let name_width = fields
+    let layout = FieldLayout::new(fields, width.saturating_sub(2) as usize);
+    let lines: Vec<Line> = fields
         .iter()
-        .map(|field| format::width(&field.name))
-        .max()
-        .unwrap_or(0)
-        .min(28);
-    let type_width = fields
-        .iter()
-        .map(|field| field.data_type.as_deref().map(format::width).unwrap_or(0))
-        .max()
-        .unwrap_or(0)
-        .min(16);
-    let indent = 2 + name_width + 2 + if type_width > 0 { type_width + 2 } else { 0 };
-    let value_width = (inner_width as usize).saturating_sub(indent + 1).max(8);
-
-    let mut lines = Vec::new();
-    for field in fields {
-        let value_style = if field.null {
-            theme::null()
-        } else {
-            Style::new()
-        };
-        let mut value_lines = Vec::new();
-        for text_line in field.value.split('\n') {
-            value_lines.extend(wrap(text_line, value_width));
-        }
-        for (position, value_line) in value_lines.into_iter().enumerate() {
-            let mut spans = Vec::new();
-            if position == 0 {
-                spans.push(Span::styled(
-                    format!(
-                        "  {:<name_width$}  ",
-                        format::truncate(&field.name, name_width)
-                    ),
-                    theme::bold(),
-                ));
-                if type_width > 0 {
-                    let data_type = field
-                        .data_type
-                        .as_deref()
-                        .unwrap_or_default()
-                        .to_lowercase();
-                    spans.push(Span::styled(
-                        format!(
-                            "{:<type_width$}  ",
-                            format::truncate(&data_type, type_width)
-                        ),
-                        theme::faint(),
-                    ));
-                }
-            } else {
-                spans.push(Span::raw(" ".repeat(indent)));
-            }
-            spans.push(Span::styled(value_line, value_style));
-            lines.push(Line::from(spans));
-        }
-    }
+        .flat_map(|field| layout.lines(field))
+        .collect();
     // As tall as the row needs, up to four fifths of the screen; past that
     // it scrolls.
     let height = (lines.len() as u16 + 2).min(screen.height * 4 / 5);
@@ -195,22 +141,116 @@ fn render_row(frame: &mut Frame, title: &str, fields: &[Field], scroll: u16) {
     frame.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), area);
 }
 
+/// The row popup's columns: name, type (when the fields have one), then the
+/// value, wrapped under itself.
+struct FieldLayout {
+    name_width: usize,
+    type_width: usize,
+    value_width: usize,
+}
+
+impl FieldLayout {
+    fn new(fields: &[Field], inner_width: usize) -> FieldLayout {
+        let name_width = fields
+            .iter()
+            .map(|field| format::width(&field.name))
+            .max()
+            .unwrap_or(0)
+            .min(28);
+        let type_width = fields
+            .iter()
+            .map(|field| field.data_type.as_deref().map(format::width).unwrap_or(0))
+            .max()
+            .unwrap_or(0)
+            .min(16);
+        let mut layout = FieldLayout {
+            name_width,
+            type_width,
+            value_width: 0,
+        };
+        layout.value_width = inner_width.saturating_sub(layout.indent() + 1).max(8);
+        layout
+    }
+
+    /// Where a value starts: past the name and the type.
+    fn indent(&self) -> usize {
+        let type_columns = if self.type_width > 0 {
+            self.type_width + 2
+        } else {
+            0
+        };
+        2 + self.name_width + 2 + type_columns
+    }
+
+    /// One field: its name and type on the first line, its value wrapped
+    /// under itself.
+    fn lines(&self, field: &Field) -> Vec<Line<'static>> {
+        let value_style = if field.null {
+            theme::null()
+        } else {
+            Style::new()
+        };
+        field
+            .value
+            .split('\n')
+            .flat_map(|text_line| wrap(text_line, self.value_width))
+            .enumerate()
+            .map(|(position, value_line)| {
+                let mut spans = if position == 0 {
+                    self.label(field)
+                } else {
+                    vec![Span::raw(" ".repeat(self.indent()))]
+                };
+                spans.push(Span::styled(value_line, value_style));
+                Line::from(spans)
+            })
+            .collect()
+    }
+
+    /// The field's name, and its type when the fields have one.
+    fn label(&self, field: &Field) -> Vec<Span<'static>> {
+        let name_width = self.name_width;
+        let mut spans = vec![Span::styled(
+            format!(
+                "  {:<name_width$}  ",
+                format::truncate(&field.name, name_width)
+            ),
+            theme::bold(),
+        )];
+        if self.type_width > 0 {
+            let type_width = self.type_width;
+            let data_type = field
+                .data_type
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase();
+            spans.push(Span::styled(
+                format!(
+                    "{:<type_width$}  ",
+                    format::truncate(&data_type, type_width)
+                ),
+                theme::faint(),
+            ));
+        }
+        spans
+    }
+}
+
 /// `text` cut into lines of at most `width` terminal columns.
 fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
+    let mut lines = Vec::new();
+    let mut line = String::new();
     let mut used = 0;
     for character in text.chars() {
         let character_width = character.width().unwrap_or(0);
         if used + character_width > width {
-            lines.push(String::new());
+            lines.push(std::mem::take(&mut line));
             used = 0;
         }
-        lines
-            .last_mut()
-            .expect("there is always a line")
-            .push(character);
+        line.push(character);
         used += character_width;
     }
+    lines.push(line);
     lines
 }
 

@@ -72,29 +72,7 @@ pub fn render(
 
     let body: Vec<Row> = rows
         .clone()
-        .map(|row_index| {
-            let selected_row = row_index == grid.selected_row;
-            let cells: Vec<TableCell> = columns
-                .clone()
-                .map(|column_index| {
-                    let column = &grid.columns[column_index];
-                    let cell = grid.rows[row_index]
-                        .get(column_index)
-                        .unwrap_or(&Cell::Null);
-                    let selected =
-                        selected_row && column_index == grid.selected_column && options.focused;
-                    body_cell(cell, column, selected)
-                })
-                .collect();
-            let style = if selected_row {
-                Style::new().bg(theme::SELECTION)
-            } else if row_index % 2 == 1 {
-                Style::new().bg(theme::STRIPE)
-            } else {
-                Style::new()
-            };
-            Row::new(cells).style(style)
-        })
+        .map(|row_index| body_row(grid, row_index, columns.clone(), options.focused))
         .collect();
 
     let table = Table::new(body, widths)
@@ -116,25 +94,12 @@ pub fn render(
     }
 
     if grid.rows.len() > body_height {
-        let mut state = ScrollbarState::new(grid.rows.len().saturating_sub(body_height))
-            .position(grid.row_offset);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(Some("│"))
-            .track_style(theme::faint())
-            .thumb_symbol("┃")
-            .thumb_style(Style::new().fg(if options.focused {
-                theme::ACCENT
-            } else {
-                theme::MUTED
-            }));
         let scrollbar_area = Rect {
             y: scrollbar_area.y + header_height + 1,
             height: scrollbar_area.height.saturating_sub(header_height + 1),
             ..scrollbar_area
         };
-        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut state);
+        render_scrollbar(frame, scrollbar_area, grid, body_height, options.focused);
     }
 
     position_line(
@@ -145,6 +110,48 @@ pub fn render(
         columns.end,
         options.more_rows,
     )
+}
+
+/// One body row: its cells over the visible `columns`, striped, the selected
+/// row lit, and its selected cell too while the grid has the focus.
+fn body_row(
+    grid: &Grid,
+    row_index: usize,
+    columns: std::ops::Range<usize>,
+    focused: bool,
+) -> Row<'static> {
+    let selected_row = row_index == grid.selected_row;
+    let cells: Vec<TableCell> = columns
+        .map(|column_index| {
+            let cell = grid.rows[row_index]
+                .get(column_index)
+                .unwrap_or(&Cell::Null);
+            let selected = selected_row && column_index == grid.selected_column && focused;
+            body_cell(cell, &grid.columns[column_index], selected)
+        })
+        .collect();
+    let style = if selected_row {
+        Style::new().bg(theme::SELECTION)
+    } else if row_index % 2 == 1 {
+        Style::new().bg(theme::STRIPE)
+    } else {
+        Style::new()
+    };
+    Row::new(cells).style(style)
+}
+
+/// The scrollbar beside the body, its thumb at the window's first row.
+fn render_scrollbar(frame: &mut Frame, area: Rect, grid: &Grid, body_height: usize, focused: bool) {
+    let mut state =
+        ScrollbarState::new(grid.rows.len().saturating_sub(body_height)).position(grid.row_offset);
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .track_style(theme::faint())
+        .thumb_symbol("┃")
+        .thumb_style(Style::new().fg(if focused { theme::ACCENT } else { theme::MUTED }));
+    frame.render_stateful_widget(scrollbar, area, &mut state);
 }
 
 fn header_cell(
