@@ -267,27 +267,62 @@ fn output_the_parser_cannot_read_is_an_output_error() {
     }
 }
 
+/// A stand-in for the duckdb CLI: a shell script in the fixture's folder that
+/// ignores its arguments and prints what a test needs the real one to.
+#[cfg(unix)]
+fn stand_in_cli(fixture: &support::Fixture, script: &str) -> DuckdbCli {
+    use std::os::unix::fs::PermissionsExt;
+
+    let executable = fixture.folder().join("stand-in-duckdb");
+    std::fs::write(&executable, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    DuckdbCli::new(executable, fixture.path())
+}
+
 /// A CLI that dies partway through a row, as an out-of-memory kill or a crash
 /// leaves it: its message on stderr, written first, then a row cut short.
 #[cfg(unix)]
 #[test]
 fn a_message_the_cli_prints_wins_over_a_row_cut_short() {
-    use std::os::unix::fs::PermissionsExt;
-
     let fixture = fixture();
-    let executable = fixture.folder().join("crashing-duckdb");
-    std::fs::write(
-        &executable,
-        "#!/bin/sh\necho 'Out of Memory Error: could not allocate block' >&2\nprintf '[{\"i\":28'\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let cli = DuckdbCli::new(executable, fixture.path());
+    let cli = stand_in_cli(
+        &fixture,
+        "echo 'Out of Memory Error: could not allocate block' >&2\nprintf '[{\"i\":28'\nexit 1",
+    );
     assert_eq!(
         cli.run("SELECT 1", usize::MAX),
         Err(QueryError::Database(
             "Out of Memory Error: could not allocate block".to_string()
         ))
+    );
+}
+
+/// Output that cannot be read, here a byte that is not UTF-8, fails the query
+/// rather than ending it early as if the rows before it were all there were.
+#[cfg(unix)]
+#[test]
+fn output_that_cannot_be_read_is_an_output_error() {
+    let fixture = fixture();
+    let cli = stand_in_cli(&fixture, "printf '[{\"a\":1},\\n{\"a\":\"\\377\"}]\\n'");
+    match cli.run("SELECT 1", usize::MAX) {
+        Err(QueryError::Output(message)) => assert!(
+            message.starts_with("cannot read the duckdb CLI's output"),
+            "message: {message}"
+        ),
+        other => panic!("expected an output error, got {other:?}"),
+    }
+}
+
+/// A message on stderr holding a byte that is not UTF-8 still reaches the
+/// user, the byte replaced, rather than being lost whole.
+#[cfg(unix)]
+#[test]
+fn a_message_that_is_not_utf8_still_reads() {
+    let fixture = fixture();
+    let cli = stand_in_cli(&fixture, "printf 'Error: a \\377 byte' >&2\nexit 1");
+    assert_eq!(
+        cli.run("SELECT 1", usize::MAX),
+        Err(QueryError::Database("Error: a \u{FFFD} byte".to_string()))
     );
 }
 

@@ -108,11 +108,12 @@ impl DuckdbCli {
             ));
         };
         // Read on its own thread, so a long error never fills the pipe while
-        // the rows are being read.
+        // the rows are being read. Read as bytes: a byte that is not UTF-8
+        // costs one character of the message, not the whole of it.
         let stderr_reader = thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
         });
         Ok(RunningQuery {
             child: Arc::new(Mutex::new(child)),
@@ -184,7 +185,13 @@ impl RunningQuery {
         let mut output_error = None;
         let mut reached_limit = false;
         for line in BufReader::new(self.stdout).lines() {
-            let Ok(line) = line else { break };
+            let line = match line {
+                Ok(line) => line,
+                Err(error) => {
+                    output_error = Some(format!("cannot read the duckdb CLI's output: {error}"));
+                    break;
+                }
+            };
             match parser.feed_line(&line) {
                 Ok(Flow::Continue) => {}
                 Ok(Flow::LimitReached) => {
