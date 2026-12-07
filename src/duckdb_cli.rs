@@ -108,13 +108,8 @@ impl DuckdbCli {
             ));
         };
         // Read on its own thread, so a long error never fills the pipe while
-        // the rows are being read. Read as bytes: a byte that is not UTF-8
-        // costs one character of the message, not the whole of it.
-        let stderr_reader = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stderr.read_to_end(&mut bytes);
-            String::from_utf8_lossy(&bytes).into_owned()
-        });
+        // the rows are being read.
+        let stderr_reader = thread::spawn(move || read_message(&mut stderr));
         Ok(RunningQuery {
             child: Arc::new(Mutex::new(child)),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -142,6 +137,66 @@ impl DuckdbCli {
             .map_err(|error| QueryError::Launch(format!("cannot start the duckdb CLI: {error}")))?;
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
+}
+
+/// The longest line of output ddb-rs reads: one row, as the CLI prints it.
+/// A longer one fails the query rather than being held whole in memory.
+const MAX_ROW_BYTES: usize = 16 << 20;
+/// The most of the CLI's error message ddb-rs keeps.
+const MAX_MESSAGE_BYTES: usize = 64 << 10;
+
+/// Reads the next line of the CLI's output into `buffer`, without its line
+/// end; `None` at the end of the output. It reads no more than
+/// [`MAX_ROW_BYTES`] of a line: past that, or on a byte that is not UTF-8,
+/// the line is an error.
+fn read_line<'buffer>(
+    reader: &mut impl BufRead,
+    buffer: &'buffer mut Vec<u8>,
+) -> Result<Option<&'buffer str>, String> {
+    buffer.clear();
+    let read = reader
+        .take(MAX_ROW_BYTES as u64 + 1)
+        .read_until(b'\n', buffer)
+        .map_err(|error| format!("cannot read the duckdb CLI's output: {error}"))?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if buffer.last() == Some(&b'\n') {
+        buffer.pop();
+    } else if buffer.len() > MAX_ROW_BYTES {
+        return Err(format!(
+            "a row of the result is longer than the {} MiB ddb-rs reads: select fewer or shorter columns",
+            MAX_ROW_BYTES >> 20
+        ));
+    }
+    std::str::from_utf8(buffer)
+        .map(Some)
+        .map_err(|error| format!("cannot read the duckdb CLI's output: {error}"))
+}
+
+/// The CLI's error message: its first [`MAX_MESSAGE_BYTES`], ending in `…`
+/// when there was more. The rest is read and dropped, so the CLI never waits
+/// on a full pipe. Read as bytes: one that is not UTF-8 costs a character of
+/// the message, not the whole of it.
+fn read_message(stderr: &mut impl Read) -> String {
+    let mut bytes = Vec::new();
+    let _ = stderr
+        .take(MAX_MESSAGE_BYTES as u64)
+        .read_to_end(&mut bytes);
+    let more = io::copy(stderr, &mut io::sink()).is_ok_and(|rest| rest > 0);
+    if more {
+        // The cut can fall inside a character: its first bytes go too.
+        let incomplete = bytes
+            .utf8_chunks()
+            .last()
+            .map_or(0, |chunk| chunk.invalid().len());
+        bytes.truncate(bytes.len() - incomplete);
+    }
+    let mut message = String::from_utf8_lossy(&bytes).into_owned();
+    if more {
+        message.push('…');
+    }
+    message
 }
 
 /// The query's process, even when a thread panicked while holding it: the
@@ -189,15 +244,18 @@ impl RunningQuery {
         let mut parser = OutputParser::new(self.row_limit);
         let mut output_error = None;
         let mut reached_limit = false;
-        for line in BufReader::new(self.stdout).lines() {
-            let line = match line {
-                Ok(line) => line,
+        let mut reader = BufReader::new(self.stdout);
+        let mut buffer = Vec::new();
+        loop {
+            let line = match read_line(&mut reader, &mut buffer) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
                 Err(error) => {
-                    output_error = Some(format!("cannot read the duckdb CLI's output: {error}"));
+                    output_error = Some(error);
                     break;
                 }
             };
-            match parser.feed_line(&line) {
+            match parser.feed_line(line) {
                 Ok(Flow::Continue) => {}
                 Ok(Flow::LimitReached) => {
                     reached_limit = true;
@@ -209,6 +267,8 @@ impl RunningQuery {
                 }
             }
         }
+        // Closed now: a CLI still writing learns that nothing reads it.
+        drop(reader);
         if reached_limit || output_error.is_some() {
             let _ = lock(&self.child).kill();
         }
@@ -272,6 +332,34 @@ mod tests {
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
         let cli = DuckdbCli::new(executable, folder.path().join("unused.duckdb"));
         (folder, cli)
+    }
+
+    #[test]
+    fn a_message_cut_inside_a_character_drops_the_half_character() {
+        let mut text = vec![b'a'; MAX_MESSAGE_BYTES - 1];
+        text.extend_from_slice("é and more".as_bytes());
+        let message = read_message(&mut io::Cursor::new(text));
+        assert!(
+            message.ends_with("a…"),
+            "ends with {:?}",
+            &message[message.len() - 8..]
+        );
+        assert_eq!(message.len(), MAX_MESSAGE_BYTES - 1 + '…'.len_utf8());
+    }
+
+    #[test]
+    fn a_row_of_exactly_the_longest_length_still_reads() {
+        let mut text = vec![b'a'; MAX_ROW_BYTES];
+        text.extend_from_slice(b"\nnext");
+        let mut reader = io::Cursor::new(text);
+        let mut buffer = Vec::new();
+        let line = read_line(&mut reader, &mut buffer).unwrap().unwrap();
+        assert_eq!(line.len(), MAX_ROW_BYTES);
+        assert_eq!(read_line(&mut reader, &mut buffer), Ok(Some("next")));
+        assert_eq!(read_line(&mut reader, &mut buffer), Ok(None));
+
+        let mut reader = io::Cursor::new(vec![b'a'; MAX_ROW_BYTES + 1]);
+        assert!(read_line(&mut reader, &mut buffer).is_err());
     }
 
     #[test]

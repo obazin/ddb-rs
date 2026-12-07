@@ -397,3 +397,31 @@ fn a_json_column_with_a_trailing_comma_does_not_fail_its_result() {
         ]
     );
 }
+
+#[test]
+fn a_row_longer_than_ddb_rs_reads_fails_its_result() {
+    let fixture = fixture();
+    let result = cli(&fixture).run("SELECT repeat('a', 17 * 1024 * 1024) AS t", usize::MAX);
+    match result {
+        Err(QueryError::Output(message)) => {
+            assert!(message.contains("16 MiB"), "message: {message}")
+        }
+        other => panic!(
+            "expected an output error, got {:?}",
+            other.map(|output| output.result_sets.len())
+        ),
+    }
+}
+
+#[test]
+fn a_long_error_message_is_cut() {
+    let fixture = fixture();
+    match cli(&fixture).run("SELECT error(repeat('b', 2000000))", usize::MAX) {
+        Err(QueryError::Database(message)) => {
+            assert!(message.contains("bbbb"), "message: {message:.80}");
+            assert!(message.len() <= 64 * 1024 + 4, "{} bytes", message.len());
+            assert!(message.ends_with('…'));
+        }
+        other => panic!("expected a database error, got {other:?}"),
+    }
+}

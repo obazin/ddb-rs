@@ -20,6 +20,8 @@ duckdb -readonly -safe -no-init -json <file> -c <sql>
 
 A run starts in about ten milliseconds, even on a file of several gigabytes, and each query runs in its own process: moving to another table, or pressing `esc`, kills the query that is no longer wanted. The interface never waits on DuckDB.
 
+A result is read a row at a time and only up to the row limit, and no row is read past 16 MiB as the CLI prints it, so what a result holds is bounded by the row limit times 16 MiB whatever the file holds. A longer row fails its query with a message saying so. Of DuckDB's error message, the first 64 KiB show.
+
 DuckDB lets several read-only processes share a file, but not a file another process holds open for writing: ddb-rs then stops at start with DuckDB's message, which names the process holding the lock.
 
 ## The screen

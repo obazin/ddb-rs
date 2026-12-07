@@ -132,9 +132,9 @@ impl OutputParser {
         }
         let mut rest = line;
         if !self.inside_result {
-            rest = rest
-                .strip_prefix('[')
-                .ok_or_else(|| format!("unexpected output from the duckdb CLI: {line}"))?;
+            rest = rest.strip_prefix('[').ok_or_else(|| {
+                format!("unexpected output from the duckdb CLI: {}", excerpt(line))
+            })?;
             self.output.result_sets.push(ResultSet::default());
             self.inside_result = true;
             if rest == "]" {
@@ -152,18 +152,22 @@ impl OutputParser {
     }
 
     fn add_row(&mut self, row_text: &str) -> Result<Flow, String> {
-        let result_set = self
-            .output
-            .result_sets
-            .last_mut()
-            .ok_or_else(|| format!("a row from the duckdb CLI outside a result: {row_text}"))?;
+        let result_set = self.output.result_sets.last_mut().ok_or_else(|| {
+            format!(
+                "a row from the duckdb CLI outside a result: {}",
+                excerpt(row_text)
+            )
+        })?;
         if result_set.rows.len() == self.row_limit {
             self.output.truncated = true;
             return Ok(Flow::LimitReached);
         }
         let (json, non_finite) = strict_json(row_text);
         let pairs: RowPairs = serde_json::from_str(&json).map_err(|error| {
-            format!("cannot read a row from the duckdb CLI ({error}): {row_text}")
+            format!(
+                "cannot read a row from the duckdb CLI ({error}): {}",
+                excerpt(row_text)
+            )
         })?;
         if result_set.columns.is_empty() {
             result_set.columns = pairs.0.iter().map(|(name, _)| name.clone()).collect();
@@ -375,6 +379,18 @@ impl<'de> Deserialize<'de> for RowPairs {
     }
 }
 
+/// Characters of a line an error message quotes: enough to recognise it,
+/// however long the line.
+const EXCERPT_CHARACTERS: usize = 200;
+
+/// The start of `text`, for an error message, with `…` when it goes on.
+fn excerpt(text: &str) -> Cow<'_, str> {
+    match text.char_indices().nth(EXCERPT_CHARACTERS) {
+        Some((end, _)) => Cow::Owned(format!("{}…", &text[..end])),
+        None => Cow::Borrowed(text),
+    }
+}
+
 /// Parses a whole output at once, without a row limit.
 pub fn parse_output(text: &str) -> Result<QueryOutput, String> {
     let mut parser = OutputParser::new(usize::MAX);
@@ -512,6 +528,23 @@ mod tests {
     fn a_word_that_only_starts_like_one_is_still_an_error() {
         assert!(parse_output("[{\"a\":nanx}]\n").is_err());
         assert!(parse_output("[{\"a\":1inf}]\n").is_err());
+    }
+
+    #[test]
+    fn an_error_quotes_only_the_start_of_a_long_line() {
+        let message = parse_output(&format!("{}\n", "x".repeat(10_000))).unwrap_err();
+        assert!(
+            message.chars().count() < 300,
+            "{} characters",
+            message.len()
+        );
+        assert!(message.ends_with('…'));
+        let message = parse_output(&format!("[{{\"a\":{}}}]\n", "y".repeat(10_000))).unwrap_err();
+        assert!(
+            message.chars().count() < 400,
+            "{} characters",
+            message.len()
+        );
     }
 
     #[test]
