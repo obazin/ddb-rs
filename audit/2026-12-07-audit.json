@@ -1,14 +1,14 @@
 {
     "date": "2026-12-07",
-    "commit": "7c1d84a",
-    "branch": "main",
+    "commit": "ad2467b",
+    "branch": "refactor-audit-findings",
     "clean": true,
-    "total": 73.1,
+    "total": 98.8,
     "dimensions": {
-        "correctness": 6.67,
+        "correctness": 10.0,
         "robustness": 10.0,
-        "isolation": 2.06,
-        "simplicity": 9.32,
+        "isolation": 9.41,
+        "simplicity": 10.0,
         "readability": 10.0
     },
     "metrics": {
@@ -21,15 +21,15 @@
             "score": 10.0
         },
         "panics_per_10k": {
-            "value": 11.82,
-            "score": 0.0
+            "value": 0.0,
+            "score": 10.0
         },
         "rule_violations": {
             "value": 0,
             "score": 10.0
         },
         "rust_line_coverage": {
-            "value": 81.94,
+            "value": 82.23,
             "score": 10.0
         },
         "consistency_gates_failing": {
@@ -37,20 +37,20 @@
             "score": 10.0
         },
         "large_files_percent": {
-            "value": 5.88,
-            "score": 4.12
+            "value": 0.0,
+            "score": 10.0
         },
         "long_functions_percent": {
-            "value": 5.44,
-            "score": 0.0
+            "value": 0.59,
+            "score": 8.82
         },
         "duplicated_tokens_percent": {
-            "value": 0.74,
+            "value": 0.71,
             "score": 10.0
         },
         "complex_functions_percent": {
-            "value": 0.68,
-            "score": 8.64
+            "value": 0.0,
+            "score": 10.0
         },
         "unformatted_files": {
             "value": 0,
@@ -66,7 +66,7 @@
         }
     },
     "size": {
-        "productionFiles": 17,
-        "productionRustLines": 3385
+        "productionFiles": 19,
+        "productionRustLines": 3462
     }
 }
