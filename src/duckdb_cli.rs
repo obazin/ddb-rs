@@ -16,10 +16,11 @@
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::query_output::{Flow, OutputParser, QueryOutput};
 
@@ -206,6 +207,22 @@ fn lock(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
     child.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Waits for the query's process to end, taking its lock only to look, so
+/// that a cancel, which takes it to kill, never waits behind the process.
+/// The pause between looks grows from 1 to 20 milliseconds: a CLI whose
+/// output has ended is usually gone by the first or second look.
+fn wait_for(child: &Mutex<Child>) -> io::Result<ExitStatus> {
+    let mut pause = Duration::from_millis(1);
+    loop {
+        let status = lock(child).try_wait()?;
+        if let Some(status) = status {
+            return Ok(status);
+        }
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
 /// Stops a running query from another thread.
 #[derive(Debug, Clone)]
 pub struct CancelHandle {
@@ -272,7 +289,7 @@ impl RunningQuery {
         if reached_limit || output_error.is_some() {
             let _ = lock(&self.child).kill();
         }
-        let status = lock(&self.child).wait();
+        let status = wait_for(&self.child);
         let stderr = self.stderr_reader.join().unwrap_or_default();
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(QueryError::Cancelled);
@@ -360,6 +377,35 @@ mod tests {
 
         let mut reader = io::Cursor::new(vec![b'a'; MAX_ROW_BYTES + 1]);
         assert!(read_line(&mut reader, &mut buffer).is_err());
+    }
+
+    #[test]
+    fn a_query_can_be_cancelled_while_its_process_is_waited_for() {
+        let (_folder, cli) = stand_in("exec sleep 60");
+        let running = cli.start("SELECT 1", usize::MAX).unwrap();
+        let child = Arc::clone(&running.child);
+        let waiter = {
+            let child = Arc::clone(&child);
+            thread::spawn(move || wait_for(&child))
+        };
+        // Let the waiter start: a lock held for the whole wait shows as held
+        // at once, while one taken only to look shows free for the second.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while child.try_lock().is_ok() && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        // Cancelling, as the interface thread does, takes the lock to kill.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = running.cancel_handle();
+        thread::spawn(move || {
+            handle.cancel();
+            let _ = sender.send(());
+        });
+        assert!(
+            receiver.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "cancelling waited for the process to end"
+        );
+        assert!(waiter.join().unwrap().is_ok());
     }
 
     #[test]
