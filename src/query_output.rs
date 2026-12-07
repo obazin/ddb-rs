@@ -6,7 +6,8 @@
 //! output line by line: it can stop at a row limit without reading the rest.
 //! A row object can repeat a key (`SELECT 1 AS a, 2 AS a`), so a row is read as
 //! an ordered list of pairs rather than a map. A DOUBLE or FLOAT that is not
-//! finite prints bare as `NaN`, `Infinity` or `-Infinity`, which is not JSON:
+//! finite prints bare as `NaN`, `Infinity` or `-Infinity`, and a JSON column
+//! prints such a value as it was stored (`nan`, `-inf`): neither is JSON, so
 //! the parser quotes them before serde_json reads the row.
 
 use std::borrow::Cow;
@@ -185,17 +186,22 @@ impl OutputParser {
     }
 }
 
-/// What the CLI prints bare for a DOUBLE or FLOAT that is not finite.
-/// `-Infinity` comes before `Infinity`, which it holds.
-const NON_FINITE: [&str; 3] = ["-Infinity", "Infinity", "NaN"];
+/// How a value that is not finite is spelled, apart from letter case and a
+/// minus sign: the CLI prints a DOUBLE or FLOAT as `NaN`, `Infinity` or
+/// `-Infinity`, and a JSON column as it was stored (`nan`, `-inf`, `INFINITY`).
+const NON_FINITE_SPELLINGS: [&str; 3] = ["nan", "inf", "infinity"];
 
-/// A row's text made JSON: each `NaN`, `Infinity` or `-Infinity` outside a
-/// string becomes a string. Also gives the positions of the pairs whose whole
-/// value was one, with the token, so that they read as numbers. Inside a list
-/// or a struct the token stays a string: a JSON value cannot hold it. A JSON
+/// A row's text made JSON: each bare value that is not finite, outside a
+/// string, becomes a string. Also gives the positions of the pairs whose whole
+/// value was one, with its spelling, so that they read as numbers. Inside a
+/// list or a struct it stays a string: a JSON value cannot hold it. A JSON
 /// column whose whole value is one of them reads as a number too.
-fn quote_non_finite(row_text: &str) -> (Cow<'_, str>, Vec<(usize, &'static str)>) {
-    if !row_text.contains("NaN") && !row_text.contains("Infinity") {
+fn quote_non_finite(row_text: &str) -> (Cow<'_, str>, Vec<(usize, &str)>) {
+    let may_hold_one = row_text
+        .as_bytes()
+        .windows(3)
+        .any(|window| window.eq_ignore_ascii_case(b"nan") || window.eq_ignore_ascii_case(b"inf"));
+    if !may_hold_one {
         return (Cow::Borrowed(row_text), Vec::new());
     }
     let mut json = String::with_capacity(row_text.len() + 8);
@@ -203,24 +209,52 @@ fn quote_non_finite(row_text: &str) -> (Cow<'_, str>, Vec<(usize, &'static str)>
     let mut scanner = JsonScanner::default();
     let mut rest = row_text;
     while let Some(character) = rest.chars().next() {
-        let token = NON_FINITE
-            .into_iter()
-            .find(|token| !scanner.inside_string && rest.starts_with(token));
-        if let Some(token) = token {
-            if scanner.depth == 1 {
-                top_level.push((scanner.pair, token));
-            }
-            json.push('"');
-            json.push_str(token);
-            json.push('"');
-            rest = &rest[token.len()..];
+        let word = if scanner.inside_string {
+            ""
         } else {
+            bare_word(rest)
+        };
+        if word.is_empty() {
             scanner.read(character);
             json.push(character);
             rest = &rest[character.len_utf8()..];
+            continue;
         }
+        if is_non_finite(word) {
+            if scanner.depth == 1 {
+                top_level.push((scanner.pair, word));
+            }
+            json.push('"');
+            json.push_str(word);
+            json.push('"');
+        } else {
+            json.push_str(word);
+        }
+        rest = &rest[word.len()..];
     }
     (Cow::Owned(json), top_level)
+}
+
+/// The bare word `text` starts with, outside a string: ASCII letters, after a
+/// minus sign if there is one; empty when it starts otherwise. `true`,
+/// `false`, `null` and a number's exponent are words too, and stay as they
+/// are. Taking the whole word keeps `nanx` from passing for `nan`.
+fn bare_word(text: &str) -> &str {
+    let letters = text.strip_prefix('-').unwrap_or(text);
+    let length = letters
+        .find(|character: char| !character.is_ascii_alphabetic())
+        .unwrap_or(letters.len());
+    if length == 0 {
+        return "";
+    }
+    &text[..text.len() - letters.len() + length]
+}
+
+fn is_non_finite(word: &str) -> bool {
+    let letters = word.strip_prefix('-').unwrap_or(word);
+    NON_FINITE_SPELLINGS
+        .iter()
+        .any(|spelling| letters.eq_ignore_ascii_case(spelling))
 }
 
 /// Where a reader stands in a row's JSON: inside a string or not, how deep
@@ -380,6 +414,33 @@ mod tests {
             output.result_sets[0].rows[0],
             [Cell::Text("a\\".into()), Cell::Number("NaN".into())]
         );
+    }
+
+    #[test]
+    fn a_json_column_keeps_its_spelling_of_a_value_that_is_not_finite() {
+        let output = parse_output(
+            "[{\"j\":[inf, nan, -inf, -NaN, INFINITY, nAn],\"k\":-nan,\"b\":true,\"e\":1e5,\"n\":null}]\n",
+        )
+        .unwrap();
+        let row = &output.result_sets[0].rows[0];
+        assert_eq!(
+            row[0],
+            Cell::Nested(serde_json::json!([
+                "inf", "nan", "-inf", "-NaN", "INFINITY", "nAn"
+            ]))
+        );
+        assert_eq!(row[1], Cell::Number("-nan".into()));
+        assert_eq!(row[2], Cell::Boolean(true));
+        // The exponent reads as it does in a row the quoting leaves alone.
+        let untouched = parse_output("[{\"e\":1e5}]\n").unwrap();
+        assert_eq!(row[3], untouched.result_sets[0].rows[0][0]);
+        assert_eq!(row[4], Cell::Null);
+    }
+
+    #[test]
+    fn a_word_that_only_starts_like_one_is_still_an_error() {
+        assert!(parse_output("[{\"a\":nanx}]\n").is_err());
+        assert!(parse_output("[{\"a\":1inf}]\n").is_err());
     }
 
     #[test]

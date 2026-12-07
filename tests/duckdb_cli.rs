@@ -360,3 +360,21 @@ fn a_double_that_is_not_finite_does_not_fail_its_result() {
         ]
     );
 }
+
+#[test]
+fn a_json_column_holding_a_value_that_is_not_finite_does_not_fail_its_result() {
+    let fixture = fixture();
+    let output = cli(&fixture)
+        .run(
+            "SELECT '[inf, -NaN, 1]'::JSON AS j, '-nan'::JSON AS k",
+            usize::MAX,
+        )
+        .unwrap();
+    assert_eq!(
+        output.result_sets[0].rows[0],
+        [
+            Cell::Nested(serde_json::json!(["inf", "-NaN", 1])),
+            Cell::Number("-nan".into()),
+        ]
+    );
+}
