@@ -251,3 +251,42 @@ fn the_runner_keeps_only_the_latest_query_of_a_slot() {
         Some(42)
     );
 }
+
+#[test]
+fn output_the_parser_cannot_read_is_an_output_error() {
+    let fixture = fixture();
+    // A line that is not JSON, then more output than a pipe holds: the CLI is
+    // still writing when the reader stops and kills it.
+    let statement = format!(".print \"not json{}\"", "\\nmore output".repeat(10_000));
+    match cli(&fixture).run(&statement, usize::MAX) {
+        Err(QueryError::Output(message)) => assert!(
+            message.starts_with("unexpected output from the duckdb CLI: not json"),
+            "message: {message}"
+        ),
+        other => panic!("expected an output error, got {other:?}"),
+    }
+}
+
+/// A CLI that dies partway through a row, as an out-of-memory kill or a crash
+/// leaves it: its message on stderr, written first, then a row cut short.
+#[cfg(unix)]
+#[test]
+fn a_message_the_cli_prints_wins_over_a_row_cut_short() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture();
+    let executable = fixture.folder().join("crashing-duckdb");
+    std::fs::write(
+        &executable,
+        "#!/bin/sh\necho 'Out of Memory Error: could not allocate block' >&2\nprintf '[{\"i\":28'\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cli = DuckdbCli::new(executable, fixture.path());
+    assert_eq!(
+        cli.run("SELECT 1", usize::MAX),
+        Err(QueryError::Database(
+            "Out of Memory Error: could not allocate block".to_string()
+        ))
+    );
+}

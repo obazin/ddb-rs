@@ -207,6 +207,17 @@ impl RunningQuery {
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(QueryError::Cancelled);
         }
+        // Before the exit status: reading stopped here and killed the process,
+        // so its status says nothing about the query. The kill writes nothing
+        // to stderr: a message there is the CLI's own, and explains the output.
+        if let Some(error) = output_error {
+            let message = stderr.trim();
+            return Err(if message.is_empty() {
+                QueryError::Output(error)
+            } else {
+                QueryError::Database(message.to_string())
+            });
+        }
         if reached_limit {
             return Ok(parser.finish());
         }
@@ -218,9 +229,6 @@ impl RunningQuery {
             } else {
                 message.to_string()
             }));
-        }
-        if let Some(error) = output_error {
-            return Err(QueryError::Output(error));
         }
         Ok(parser.finish())
     }
