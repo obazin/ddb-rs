@@ -23,8 +23,8 @@ It writes `audit/<date>-audit.md` and `audit/<date>-audit.json`. Do not edit the
 
 The report's "Not checked mechanically" section lists these; read for them:
 
-1. **The read-only boundary, adversarially — dispatch the `duckdb-cli-reviewer` subagent (mandatory).** Brief it on the current boundary: `src/duckdb_cli.rs`, `src/runner.rs`, `src/sql.rs`, `src/catalog.rs`, `src/query_output.rs`, and their callers in `src/application.rs` and `src/main.rs`. An inline read does not replace it.
-2. **README.md against behaviour** (`.claude/rules/documentation.md`): check the views, keys and options it describes against `src/application.rs` and the `?` help in `src/ui/popup.rs`, in both directions.
+1. **The read-only boundary, adversarially — dispatch the `duckdb-cli-reviewer` subagent (mandatory).** Brief it on the current boundary: `src/duckdb_cli.rs`, `src/runner.rs`, `src/sql.rs`, `src/catalog.rs`, `src/query_output.rs`, and their callers in `src/application/` and `src/main.rs`. An inline read does not replace it.
+2. **README.md against behaviour** (`.claude/rules/documentation.md`): check the views, keys and options it describes against `src/application/keys.rs` and the `?` help in `src/ui/popup.rs`, in both directions.
 3. **The layers** (`.claude/rules/layers.md`): state decided in `ui`, drawing decided in `application`, parsing done outside `catalog` and `query_output`, a style built outside `theme`.
 4. **Naming and followability**: identifiers that abbreviate (the user's naming rule), and code a reader cannot follow unaided. Start from the report's longest and most complex functions.
 
