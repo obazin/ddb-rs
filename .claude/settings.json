@@ -1,0 +1,93 @@
+{
+    "permissions": {
+        "allow": [
+            "Bash(ast-grep:*)",
+            "Bash(sg:*)",
+            "mcp__context7__*",
+            "mcp__plugin_context7_context7__*",
+            "Bash(cargo build *)",
+            "Bash(cargo check *)",
+            "Bash(cargo test *)",
+            "Bash(cargo clippy *)",
+            "Bash(cargo run *)",
+            "Bash(cargo fmt *)",
+            "Bash(cargo doc *)",
+            "Bash(cargo tree *)",
+            "Bash(cargo metadata *)",
+            "Bash(cargo search *)",
+            "Bash(cargo llvm-cov *)",
+            "Bash(cargo audit *)",
+            "Bash(cargo outdated *)",
+            "Bash(rustc --version)",
+            "Bash(direnv exec . *)",
+            "Bash(just *)",
+            "Bash(python3 scripts/audit.py *)",
+            "Bash(taplo fmt *)",
+            "Bash(nixfmt *)",
+            "Bash(shellcheck *)",
+            "Bash(nix build*)",
+            "Bash(nix flake check*)",
+            "Bash(duckdb -version)",
+            "Bash(duckdb -readonly *)",
+            "Bash(git status*)",
+            "Bash(git log *)",
+            "Bash(git diff *)",
+            "Bash(git show *)",
+            "Bash(git add *)",
+            "Bash(git commit *)",
+            "Bash(git branch *)",
+            "Bash(git switch *)",
+            "Bash(git mv *)",
+            "Bash(git rm *)",
+            "Bash(git cherry-pick *)",
+            "Bash(git format-patch *)",
+            "Bash(gh issue *)",
+            "Bash(gh label *)",
+            "Bash(gh repo view*)",
+            "Bash(gh pr view *)",
+            "Skill(audit)",
+            "Skill(debug)"
+        ],
+        "ask": [
+            "Bash(git reset --hard*)",
+            "Bash(git branch -D *)",
+            "Bash(git clean *)",
+            "Bash(git push *)",
+            "Bash(git rebase *)",
+            "Bash(git checkout -- *)",
+            "Bash(git restore *)",
+            "Bash(cargo update*)",
+            "Bash(nix flake update*)"
+        ]
+    },
+    "enabledPlugins": {
+        "rust-analyzer-lsp@claude-plugins-official": true,
+        "feature-dev@claude-plugins-official": true
+    },
+    "hooks": {
+        "PreToolUse": [
+            {
+                "matcher": "Edit|Write",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/refuse-lock-file-edit.sh\""
+                    }
+                ]
+            }
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "Edit|Write",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "statusMessage": "rustfmt and cargo check...",
+                        "command": "sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/after-rust-edit.sh\"",
+                        "timeout": 180
+                    }
+                ]
+            }
+        ]
+    }
+}

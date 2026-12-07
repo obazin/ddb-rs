@@ -70,6 +70,10 @@ impl DuckdbCli {
 
     /// The arguments every query runs with; see the module documentation.
     fn command(&self, sql: &str) -> Command {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the one place a query's process is built, with its read-only flags"
+        )]
         let mut command = Command::new(&self.executable);
         command
             .args(["-readonly", "-safe", "-no-init", "-json"])
@@ -119,6 +123,10 @@ impl DuckdbCli {
 
     /// The CLI's version, as `duckdb -version` prints it: `v1.5.3 (…) hash`.
     pub fn version(&self) -> Result<String, QueryError> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`-version` opens no database, so it needs none of the read-only flags"
+        )]
         let output = Command::new(&self.executable)
             .arg("-version")
             .stdin(Stdio::null())

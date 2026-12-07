@@ -1,0 +1,8 @@
+# Every process ddb-rs starts is the duckdb CLI, started by `duckdb_cli`, which
+# gives it `-readonly -safe -no-init -json`: that is what keeps the opened file
+# unchanged (`.claude/rules/read-only.md`). A `Command` built anywhere else would
+# run without those flags. The test fixture that writes its database carries an
+# `expect`.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "start the duckdb CLI through ddb_rs::duckdb_cli::DuckdbCli, which opens the file read-only and without file system access" },
+]

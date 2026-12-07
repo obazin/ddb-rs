@@ -12,6 +12,23 @@
       lib:
       let
         pkgs = lib.pkgs;
+
+        # rustc's own LLVM tools, from the same pinned channel as the shell's
+        # toolchain (whose manifest hash covers every component), for Rust
+        # coverage: llvm-profdata must read the profile format of rustc's LLVM.
+        # Built apart so the toolchain on PATH stays the one rust-projects pins.
+        pinnedChannel = (fromTOML (builtins.readFile lib.toolchainFile)).toolchain.channel;
+        llvmTools = lib.mkToolchain {
+          file = builtins.toFile "rust-toolchain.toml" ''
+            [toolchain]
+            channel = "${pinnedChannel}"
+            components = ["llvm-tools"]
+            profile = "minimal"
+          '';
+          sha256 = lib.toolchainSha256;
+        };
+        llvmBin = "${llvmTools}/lib/rustlib/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/bin";
+
         project = lib.mkRustProject {
           name = "ddb-rs";
           src = ./.;
@@ -19,7 +36,31 @@
           # ddb-rs links no database library: every query is a run of the
           # duckdb CLI. The dev shell carries it for running the explorer and
           # its tests, and the build for the integration tests.
-          extra = [ pkgs.duckdb ];
+          #
+          # The audit's measuring tools (`scripts/audit.py`, `just audit`):
+          # Python with lizard for function length, complexity and duplication,
+          # cargo-llvm-cov for coverage (reading profiles with `llvmTools`
+          # above). cargo-audit, taplo, nixfmt and shellcheck come with the
+          # rust-projects shell. just runs the recipes, ast-grep searches code
+          # structurally (`.claude/rules/code-search.md`).
+          extra = [
+            pkgs.duckdb
+            (pkgs.python3.withPackages (python: [ python.lizard ]))
+            pkgs.cargo-llvm-cov
+            pkgs.just
+            pkgs.ast-grep
+          ];
+          env = {
+            LLVM_COV = "${llvmBin}/llvm-cov";
+            LLVM_PROFDATA = "${llvmBin}/llvm-profdata";
+          };
+          # The commit-time gates live in `.githooks/`; entering the shell
+          # points git at them.
+          hook = ''
+            if [ -d "$root/.git" ]; then
+              git -C "$root" config core.hooksPath .githooks
+            fi
+          '';
           nativeCheckInputs = [ pkgs.duckdb ];
 
           meta = {

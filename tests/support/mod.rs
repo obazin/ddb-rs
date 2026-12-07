@@ -42,6 +42,10 @@ CREATE VIEW plentiful AS SELECT name, stock FROM products WHERE stock >= 2600;
 pub fn fixture() -> Fixture {
     let folder = tempfile::tempdir().expect("a temporary folder");
     let fixture = Fixture { folder };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the fixture writes its database, so it runs the CLI without the read-only flags"
+    )]
     let status = Command::new(duckdb_executable())
         .arg(fixture.path())
         .arg("-c")

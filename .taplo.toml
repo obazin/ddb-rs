@@ -1,0 +1,5 @@
+# TOML formatting (`just fmt`, the pre-commit hook, `just audit`) at the width
+# and indentation rustfmt gives the Rust: 100 columns, four spaces.
+[formatting]
+column_width = 100
+indent_string = "    "

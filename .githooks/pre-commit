@@ -1,0 +1,69 @@
+#!/bin/sh
+# Commit-time gates, each run only when a file it guards is staged.
+#
+# Enabled by the dev shell, which sets `core.hooksPath = .githooks` on entry
+# (or run `git config core.hooksPath .githooks` once). The gates check the
+# files on disk, so stage what you mean to commit. Bypass a single commit
+# with `git commit --no-verify`.
+
+# The tools come from the dev shell. A commit made outside it (an editor, a
+# git client) re-runs this hook inside it through direnv.
+if ! command -v cargo >/dev/null 2>&1 && [ -z "${DDB_RS_HOOK_IN_SHELL:-}" ] && command -v direnv >/dev/null 2>&1; then
+    DDB_RS_HOOK_IN_SHELL=1 exec direnv exec "$(git rev-parse --show-toplevel)" "$0" "$@"
+fi
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+[ -n "$staged" ] || exit 0
+
+fail() {
+    echo "✗ $1"
+    echo "  (bypass this one commit with: git commit --no-verify)"
+    exit 1
+}
+
+# Rule checks (`python3 scripts/audit.py --rules-only`, the searches of
+# `just audit`): a commit cannot add or keep a violation in a file it touches,
+# and a change to CLAUDE.md or `.claude/rules/` keeps the index matching the
+# rule files.
+echo "→ running the rule checks on the staged files"
+# shellcheck disable=SC2086 # one argument per staged path
+python3 scripts/audit.py --rules-only --files $staged \
+    || fail "a rule check failed on a staged file — see .claude/rules/."
+
+# Rust: formatting (stock rustfmt), Clippy with warnings denied, and rustdoc
+# with warnings denied — a doc link to something that is not there sends the
+# reader looking for a symbol that does not exist. Clippy reads clippy.toml,
+# which keeps every process start in `duckdb_cli`.
+if printf '%s\n' "$staged" | grep -qE '(\.rs|^Cargo\.(toml|lock)|^clippy\.toml)$'; then
+    echo "→ Rust change staged — running cargo fmt --check"
+    cargo fmt --all --check || fail "Rust sources are not formatted — run \`just fmt\` and re-stage."
+
+    echo "→ Rust change staged — running cargo clippy (deny warnings)"
+    cargo clippy --all-targets --quiet -- -D warnings || fail "Clippy reported warnings — run \`just clippy\` to see them."
+
+    echo "→ Rust change staged — running cargo doc (deny warnings)"
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --quiet \
+        || fail "rustdoc reported warnings — run \`just doc-check\` to see them."
+fi
+
+# TOML and Nix formatting, on the staged files only.
+staged_toml=$(printf '%s\n' "$staged" | grep -E '\.toml$' || true)
+if [ -n "$staged_toml" ]; then
+    echo "→ TOML staged — running taplo fmt --check"
+    # shellcheck disable=SC2086
+    RUST_LOG=warn taplo fmt --check $staged_toml || fail "TOML files are not formatted — run \`just fmt\` and re-stage."
+fi
+staged_nix=$(printf '%s\n' "$staged" | grep -E '\.nix$' || true)
+if [ -n "$staged_nix" ]; then
+    echo "→ Nix staged — running nixfmt --check"
+    # shellcheck disable=SC2086
+    nixfmt --check $staged_nix || fail "Nix files are not formatted — run \`just fmt\` and re-stage."
+fi
+
+# Shell scripts: the hooks themselves.
+staged_shell=$(printf '%s\n' "$staged" | grep -E '(^\.githooks/|\.sh$)' || true)
+if [ -n "$staged_shell" ]; then
+    echo "→ shell script staged — running shellcheck"
+    # shellcheck disable=SC2086
+    shellcheck $staged_shell || fail "shellcheck reported findings."
+fi
