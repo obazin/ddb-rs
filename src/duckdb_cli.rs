@@ -18,7 +18,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use crate::query_output::{Flow, OutputParser, QueryOutput};
@@ -144,6 +144,13 @@ impl DuckdbCli {
     }
 }
 
+/// The query's process, even when a thread panicked while holding it: the
+/// panic leaves nothing half done in a `Child`, and the process must still be
+/// killed and waited for.
+fn lock(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
+    child.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Stops a running query from another thread.
 #[derive(Debug, Clone)]
 pub struct CancelHandle {
@@ -154,9 +161,7 @@ pub struct CancelHandle {
 impl CancelHandle {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-        }
+        let _ = lock(&self.child).kill();
     }
 }
 
@@ -204,12 +209,10 @@ impl RunningQuery {
                 }
             }
         }
-        if (reached_limit || output_error.is_some())
-            && let Ok(mut child) = self.child.lock()
-        {
-            let _ = child.kill();
+        if reached_limit || output_error.is_some() {
+            let _ = lock(&self.child).kill();
         }
-        let status = self.child.lock().map_err(|_| QueryError::Cancelled)?.wait();
+        let status = lock(&self.child).wait();
         let stderr = self.stderr_reader.join().unwrap_or_default();
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(QueryError::Cancelled);
@@ -238,5 +241,84 @@ impl RunningQuery {
             }));
         }
         Ok(parser.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Poisons the lock on the query's process, as a thread panicking while
+    /// it holds the lock would.
+    fn poison(child: &Arc<Mutex<Child>>) {
+        let holder = Arc::clone(child);
+        let _ = thread::spawn(move || {
+            let _guard = holder.lock();
+            panic!("a thread panics while it holds the lock");
+        })
+        .join();
+        assert!(child.is_poisoned());
+    }
+
+    /// A program standing in for the CLI: a shell script that ignores its
+    /// arguments, in a folder removed on drop.
+    fn stand_in(script: &str) -> (tempfile::TempDir, DuckdbCli) {
+        let folder = tempfile::tempdir().unwrap();
+        let executable = folder.path().join("stand-in-duckdb");
+        std::fs::write(&executable, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = DuckdbCli::new(executable, folder.path().join("unused.duckdb"));
+        (folder, cli)
+    }
+
+    #[test]
+    fn a_poisoned_lock_still_waits_for_the_process() {
+        // `true` ignores its arguments and exits at once, printing nothing.
+        let running = DuckdbCli::new("true", "unused.duckdb")
+            .start("SELECT 1", usize::MAX)
+            .unwrap();
+        poison(&running.child);
+        assert_eq!(running.finish(), Ok(QueryOutput::default()));
+    }
+
+    #[test]
+    fn a_poisoned_lock_still_lets_a_query_be_cancelled() {
+        let (_folder, cli) = stand_in("exec sleep 60");
+        let running = cli.start("SELECT 1", usize::MAX).unwrap();
+        let child = Arc::clone(&running.child);
+        poison(&child);
+        running.cancel_handle().cancel();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ended = loop {
+            let ended = lock(&child).try_wait().unwrap().is_some();
+            if ended || Instant::now() > deadline {
+                break ended;
+            }
+            thread::yield_now();
+        };
+        assert!(ended, "the cancelled process still runs");
+        assert_eq!(running.finish(), Err(QueryError::Cancelled));
+    }
+
+    #[test]
+    fn a_poisoned_lock_still_stops_a_query_whose_output_cannot_be_read() {
+        // A line that is not JSON, then the stand-in waits a minute: only the
+        // kill that follows a refused line ends it sooner.
+        let (_folder, cli) = stand_in("echo 'not json'\nexec sleep 60");
+        let running = cli.start("SELECT 1", usize::MAX).unwrap();
+        poison(&running.child);
+        let started = Instant::now();
+        let result = running.finish();
+        assert!(
+            matches!(&result, Err(QueryError::Output(message)) if message.contains("not json")),
+            "result: {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the process was waited for, not killed"
+        );
     }
 }
