@@ -1,0 +1,294 @@
+//! The results of a query, parsed from the duckdb CLI's `-json` output.
+//!
+//! The CLI prints each statement's result as a JSON array with one row object
+//! per line: `[{"a":1},` … `{"a":2}]`, or `[]` when it has no rows. A string
+//! escapes its newlines, so a row never spans lines, and the parser reads the
+//! output line by line: it can stop at a row limit without reading the rest.
+//! A row object can repeat a key (`SELECT 1 AS a, 2 AS a`), so a row is read as
+//! an ordered list of pairs rather than a map.
+
+use std::fmt;
+
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde_json::Value;
+
+/// One value of a result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cell {
+    Null,
+    Boolean(bool),
+    /// A JSON number, as the CLI printed it: a BIGINT keeps every digit.
+    Number(String),
+    /// A JSON string: VARCHAR, but also the types the CLI quotes (HUGEINT,
+    /// DECIMAL, dates, timestamps, BLOB).
+    Text(String),
+    /// A LIST, STRUCT or MAP.
+    Nested(Value),
+}
+
+impl Cell {
+    fn from_value(value: Value) -> Cell {
+        match value {
+            Value::Null => Cell::Null,
+            Value::Bool(boolean) => Cell::Boolean(boolean),
+            Value::Number(number) => Cell::Number(number.to_string()),
+            Value::String(text) => Cell::Text(text),
+            nested @ (Value::Array(_) | Value::Object(_)) => Cell::Nested(nested),
+        }
+    }
+
+    /// The cell as text when it is a string or a number.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Cell::Text(text) | Cell::Number(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The cell as an unsigned integer, from a number or a numeric string.
+    pub fn as_unsigned(&self) -> Option<u64> {
+        self.as_text().and_then(|text| text.parse().ok())
+    }
+
+    pub fn as_boolean(&self) -> Option<bool> {
+        match self {
+            Cell::Boolean(boolean) => Some(*boolean),
+            _ => None,
+        }
+    }
+}
+
+/// The rows one statement returned. `columns` is empty when it returned no
+/// row: the CLI prints `[]` without naming them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResultSet {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Cell>>,
+}
+
+impl ResultSet {
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|column| column == name)
+    }
+
+    /// The cell of `row` in the column called `name`.
+    pub fn cell<'a>(&self, row: &'a [Cell], name: &str) -> Option<&'a Cell> {
+        self.column_index(name).and_then(|index| row.get(index))
+    }
+}
+
+/// Everything a run of the CLI printed: one result set per statement that
+/// returns rows, in order.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct QueryOutput {
+    pub result_sets: Vec<ResultSet>,
+    /// The run hit the row limit and was stopped there: the last result set
+    /// holds only its first rows, and the statements after it never ran.
+    pub truncated: bool,
+}
+
+impl QueryOutput {
+    pub fn last(&self) -> Option<&ResultSet> {
+        self.result_sets.last()
+    }
+}
+
+/// What the reader does after a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    /// The current result set holds `row_limit` rows and another one came:
+    /// stop reading.
+    LimitReached,
+}
+
+/// Builds a [`QueryOutput`] from the CLI's output, one line at a time.
+#[derive(Debug)]
+pub struct OutputParser {
+    output: QueryOutput,
+    row_limit: usize,
+    /// A result set is open: its closing `]` has not been read yet.
+    inside_result: bool,
+}
+
+impl OutputParser {
+    pub fn new(row_limit: usize) -> OutputParser {
+        OutputParser {
+            output: QueryOutput::default(),
+            row_limit,
+            inside_result: false,
+        }
+    }
+
+    pub fn feed_line(&mut self, line: &str) -> Result<Flow, String> {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            return Ok(Flow::Continue);
+        }
+        let mut rest = line;
+        if !self.inside_result {
+            rest = rest
+                .strip_prefix('[')
+                .ok_or_else(|| format!("unexpected output from the duckdb CLI: {line}"))?;
+            self.output.result_sets.push(ResultSet::default());
+            self.inside_result = true;
+            if rest == "]" {
+                self.inside_result = false;
+                return Ok(Flow::Continue);
+            }
+        }
+        let row_text = if let Some(row_text) = rest.strip_suffix(']') {
+            self.inside_result = false;
+            row_text
+        } else {
+            rest.strip_suffix(',').unwrap_or(rest)
+        };
+        self.add_row(row_text)
+    }
+
+    fn add_row(&mut self, row_text: &str) -> Result<Flow, String> {
+        let result_set = self
+            .output
+            .result_sets
+            .last_mut()
+            .expect("a row belongs to the result set opened before it");
+        if result_set.rows.len() == self.row_limit {
+            self.output.truncated = true;
+            return Ok(Flow::LimitReached);
+        }
+        let pairs: RowPairs = serde_json::from_str(row_text).map_err(|error| {
+            format!("cannot read a row from the duckdb CLI ({error}): {row_text}")
+        })?;
+        if result_set.columns.is_empty() {
+            result_set.columns = pairs.0.iter().map(|(name, _)| name.clone()).collect();
+        }
+        result_set.rows.push(
+            pairs
+                .0
+                .into_iter()
+                .map(|(_, value)| Cell::from_value(value))
+                .collect(),
+        );
+        Ok(Flow::Continue)
+    }
+
+    pub fn finish(self) -> QueryOutput {
+        self.output
+    }
+}
+
+/// A row object read as its pairs, in order and with repeated keys kept.
+struct RowPairs(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for RowPairs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<RowPairs, D::Error> {
+        struct PairsVisitor;
+
+        impl<'de> Visitor<'de> for PairsVisitor {
+            type Value = RowPairs;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a row object")
+            }
+
+            fn visit_map<Access: MapAccess<'de>>(
+                self,
+                mut map: Access,
+            ) -> Result<RowPairs, Access::Error> {
+                let mut pairs = Vec::new();
+                while let Some(pair) = map.next_entry::<String, Value>()? {
+                    pairs.push(pair);
+                }
+                Ok(RowPairs(pairs))
+            }
+        }
+
+        deserializer.deserialize_map(PairsVisitor)
+    }
+}
+
+/// Parses a whole output at once, without a row limit.
+pub fn parse_output(text: &str) -> Result<QueryOutput, String> {
+    let mut parser = OutputParser::new(usize::MAX);
+    for line in text.lines() {
+        parser.feed_line(line)?;
+    }
+    Ok(parser.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_their_column_order_and_types() {
+        let output = parse_output(
+            "[{\"i\":9007199254740993,\"t\":\"a\\\"b\\nc\",\"b\":true,\"n\":null,\"l\":[1,2],\"s\":{\"z\":1,\"a\":2}},\n\
+             {\"i\":2,\"t\":\"x\",\"b\":false,\"n\":null,\"l\":[],\"s\":{\"z\":3,\"a\":4}}]\n",
+        )
+        .unwrap();
+        let result_set = &output.result_sets[0];
+        assert_eq!(result_set.columns, ["i", "t", "b", "n", "l", "s"]);
+        assert_eq!(result_set.rows.len(), 2);
+        let first = &result_set.rows[0];
+        assert_eq!(first[0], Cell::Number("9007199254740993".into()));
+        assert_eq!(first[1], Cell::Text("a\"b\nc".into()));
+        assert_eq!(first[2], Cell::Boolean(true));
+        assert_eq!(first[3], Cell::Null);
+        assert!(
+            matches!(&first[5], Cell::Nested(value) if value.as_object().is_some_and(|object| object.keys().eq(["z", "a"])))
+        );
+        assert!(!output.truncated);
+    }
+
+    #[test]
+    fn a_repeated_column_name_keeps_both_columns() {
+        let output = parse_output("[{\"a\":1,\"a\":2}]\n").unwrap();
+        assert_eq!(output.result_sets[0].columns, ["a", "a"]);
+        assert_eq!(
+            output.result_sets[0].rows[0],
+            [Cell::Number("1".into()), Cell::Number("2".into())]
+        );
+    }
+
+    #[test]
+    fn each_statement_gives_its_own_result_set_even_an_empty_one() {
+        let output = parse_output("[{\"a\":1}]\n[]\n[{\"b\":2},\n{\"b\":3}]\n").unwrap();
+        assert_eq!(output.result_sets.len(), 3);
+        assert!(output.result_sets[1].rows.is_empty());
+        assert!(output.result_sets[1].columns.is_empty());
+        assert_eq!(output.last().unwrap().rows.len(), 2);
+    }
+
+    #[test]
+    fn the_row_limit_stops_at_the_first_row_past_it() {
+        let mut parser = OutputParser::new(2);
+        assert_eq!(parser.feed_line("[{\"a\":1},").unwrap(), Flow::Continue);
+        assert_eq!(parser.feed_line("{\"a\":2},").unwrap(), Flow::Continue);
+        assert_eq!(parser.feed_line("{\"a\":3},").unwrap(), Flow::LimitReached);
+        let output = parser.finish();
+        assert!(output.truncated);
+        assert_eq!(output.result_sets[0].rows.len(), 2);
+    }
+
+    #[test]
+    fn exactly_the_limit_is_not_truncated() {
+        let mut parser = OutputParser::new(2);
+        parser.feed_line("[{\"a\":1},").unwrap();
+        parser.feed_line("{\"a\":2}]").unwrap();
+        assert!(!parser.finish().truncated);
+    }
+
+    #[test]
+    fn text_that_is_not_json_output_is_an_error() {
+        assert!(parse_output("Catalog Error: nope\n").is_err());
+    }
+
+    #[test]
+    fn cells_read_as_text_numbers_and_booleans() {
+        assert_eq!(Cell::Number("12".into()).as_unsigned(), Some(12));
+        assert_eq!(Cell::Text("12".into()).as_unsigned(), Some(12));
+        assert_eq!(Cell::Null.as_unsigned(), None);
+        assert_eq!(Cell::Boolean(true).as_boolean(), Some(true));
+    }
+}

@@ -1,0 +1,212 @@
+//! Runs SQL through the duckdb CLI, one process per query.
+//!
+//! ddb-rs links no database library. Each query is a run of
+//! `duckdb -readonly -safe -no-init -json <file> -c <sql>`:
+//!
+//! - `-readonly` opens the file read-only, so a statement that writes fails;
+//! - `-safe` turns off file system access (`COPY … TO`, `ATTACH`, `read_csv`,
+//!   installing extensions), the dot commands that reach outside (`.shell`,
+//!   `.output`), and locks the configuration so no statement turns them back on;
+//! - `-no-init` skips `~/.duckdbrc`, which could change the output format.
+//!
+//! A process starts in about ten milliseconds, even on a file of several
+//! gigabytes, and runs apart from the others: a query that is no longer
+//! wanted is cancelled by killing its process.
+
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use crate::query_output::{Flow, OutputParser, QueryOutput};
+
+/// Why a query gave no result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryError {
+    /// The CLI could not be started.
+    Launch(String),
+    /// The query was cancelled before it finished.
+    Cancelled,
+    /// DuckDB refused or failed the query: its message, as the CLI printed it.
+    Database(String),
+    /// The CLI printed something ddb-rs cannot read.
+    Output(String),
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            QueryError::Launch(message)
+            | QueryError::Database(message)
+            | QueryError::Output(message) => formatter.write_str(message),
+            QueryError::Cancelled => formatter.write_str("cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for QueryError {}
+
+/// The duckdb CLI, bound to one database file.
+#[derive(Debug, Clone)]
+pub struct DuckdbCli {
+    executable: PathBuf,
+    database: PathBuf,
+}
+
+impl DuckdbCli {
+    pub fn new(executable: impl Into<PathBuf>, database: impl Into<PathBuf>) -> DuckdbCli {
+        DuckdbCli {
+            executable: executable.into(),
+            database: database.into(),
+        }
+    }
+
+    pub fn database(&self) -> &Path {
+        &self.database
+    }
+
+    /// The arguments every query runs with; see the module documentation.
+    fn command(&self, sql: &str) -> Command {
+        let mut command = Command::new(&self.executable);
+        command
+            .args(["-readonly", "-safe", "-no-init", "-json"])
+            .arg(&self.database)
+            .arg("-c")
+            .arg(sql)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// Starts `sql`; the rows past `row_limit` in a result set stop the run.
+    pub fn start(&self, sql: &str, row_limit: usize) -> Result<RunningQuery, QueryError> {
+        let mut child = self.command(sql).spawn().map_err(|error| {
+            let executable = self.executable.display();
+            if error.kind() == io::ErrorKind::NotFound {
+                QueryError::Launch(format!(
+                    "the duckdb CLI was not found ({executable}): install it, or name it with --duckdb"
+                ))
+            } else {
+                QueryError::Launch(format!("cannot start the duckdb CLI ({executable}): {error}"))
+            }
+        })?;
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let mut stderr = child.stderr.take().expect("stderr is piped");
+        // Read on its own thread, so a long error never fills the pipe while
+        // the rows are being read.
+        let stderr_reader = thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        Ok(RunningQuery {
+            child: Arc::new(Mutex::new(child)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            stdout,
+            stderr_reader,
+            row_limit,
+        })
+    }
+
+    /// Runs `sql` to the end on this thread.
+    pub fn run(&self, sql: &str, row_limit: usize) -> Result<QueryOutput, QueryError> {
+        self.start(sql, row_limit)?.finish()
+    }
+
+    /// The CLI's version, as `duckdb -version` prints it: `v1.5.3 (…) hash`.
+    pub fn version(&self) -> Result<String, QueryError> {
+        let output = Command::new(&self.executable)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| QueryError::Launch(format!("cannot start the duckdb CLI: {error}")))?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+}
+
+/// Stops a running query from another thread.
+#[derive(Debug, Clone)]
+pub struct CancelHandle {
+    child: Arc<Mutex<Child>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+        }
+    }
+}
+
+/// A query whose process is running.
+#[derive(Debug)]
+pub struct RunningQuery {
+    child: Arc<Mutex<Child>>,
+    cancelled: Arc<AtomicBool>,
+    stdout: ChildStdout,
+    stderr_reader: JoinHandle<String>,
+    row_limit: usize,
+}
+
+impl RunningQuery {
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle {
+            child: Arc::clone(&self.child),
+            cancelled: Arc::clone(&self.cancelled),
+        }
+    }
+
+    /// Reads the output to its end, or to the row limit, and waits for the
+    /// process.
+    pub fn finish(self) -> Result<QueryOutput, QueryError> {
+        let mut parser = OutputParser::new(self.row_limit);
+        let mut output_error = None;
+        let mut reached_limit = false;
+        for line in BufReader::new(self.stdout).lines() {
+            let Ok(line) = line else { break };
+            match parser.feed_line(&line) {
+                Ok(Flow::Continue) => {}
+                Ok(Flow::LimitReached) => {
+                    reached_limit = true;
+                    break;
+                }
+                Err(error) => {
+                    output_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if (reached_limit || output_error.is_some())
+            && let Ok(mut child) = self.child.lock()
+        {
+            let _ = child.kill();
+        }
+        let status = self.child.lock().map_err(|_| QueryError::Cancelled)?.wait();
+        let stderr = self.stderr_reader.join().unwrap_or_default();
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(QueryError::Cancelled);
+        }
+        if reached_limit {
+            return Ok(parser.finish());
+        }
+        let succeeded = status.map(|status| status.success()).unwrap_or(false);
+        if !succeeded {
+            let message = stderr.trim();
+            return Err(QueryError::Database(if message.is_empty() {
+                "the duckdb CLI stopped without a message".to_string()
+            } else {
+                message.to_string()
+            }));
+        }
+        if let Some(error) = output_error {
+            return Err(QueryError::Output(error));
+        }
+        Ok(parser.finish())
+    }
+}

@@ -1,0 +1,253 @@
+//! The duckdb CLI as ddb-rs runs it: the catalog it reads, the read-only and
+//! no-file-access guarantees, the row limit and cancellation.
+
+mod support;
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ddb_rs::catalog::{
+    RelationDetails, RelationKind, RelationName, STARTUP_STATEMENT, Startup, details_statement,
+};
+use ddb_rs::duckdb_cli::{DuckdbCli, QueryError};
+use ddb_rs::query_output::Cell;
+use ddb_rs::runner::{Runner, Slot};
+use ddb_rs::sql::{self, Sort, SortDirection};
+use support::{duckdb_executable, fixture};
+
+fn cli(fixture: &support::Fixture) -> DuckdbCli {
+    DuckdbCli::new(duckdb_executable(), fixture.path())
+}
+
+fn products() -> RelationName {
+    RelationName {
+        schema: "main".into(),
+        name: "products".into(),
+    }
+}
+
+#[test]
+fn the_catalog_lists_the_tables_and_views_of_every_schema() {
+    let fixture = fixture();
+    let startup =
+        Startup::from_output(&cli(&fixture).run(STARTUP_STATEMENT, usize::MAX).unwrap()).unwrap();
+    assert!(
+        startup.version.starts_with('v'),
+        "version: {}",
+        startup.version
+    );
+    assert_eq!(startup.database_name, "explore");
+    let names: Vec<String> = startup
+        .catalog
+        .relations
+        .iter()
+        .map(|relation| relation.name.display())
+        .collect();
+    assert_eq!(
+        names,
+        ["archive.odd \"name\"", "main.products", "main.plentiful"]
+    );
+    let products = &startup.catalog.relations[1];
+    assert_eq!(products.kind, RelationKind::Table);
+    assert_eq!(products.estimated_rows, Some(450));
+    assert_eq!(products.column_count, 4);
+    assert_eq!(products.comment.as_deref(), Some("what the shop sells"));
+    assert_eq!(startup.catalog.relations[2].kind, RelationKind::View);
+}
+
+#[test]
+fn details_give_columns_constraints_and_indexes() {
+    let fixture = fixture();
+    let output = cli(&fixture)
+        .run(&details_statement(&products()), usize::MAX)
+        .unwrap();
+    let details = RelationDetails::from_output(&output).unwrap();
+    let columns: Vec<(&str, &str, bool)> = details
+        .columns
+        .iter()
+        .map(|column| {
+            (
+                column.name.as_str(),
+                column.data_type.as_str(),
+                column.nullable,
+            )
+        })
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            ("id", "INTEGER", false),
+            ("name", "VARCHAR", false),
+            ("stock", "INTEGER", true),
+            ("category", "VARCHAR", true)
+        ]
+    );
+    assert_eq!(details.columns[3].default.as_deref(), Some("'none'"));
+    assert!(details.is_primary_key("id"));
+    assert_eq!(details.indexes.len(), 1);
+    assert_eq!(details.indexes[0].name, "products_stock");
+}
+
+#[test]
+fn an_oddly_named_relation_reads_like_any_other() {
+    let fixture = fixture();
+    let relation = RelationName {
+        schema: "archive".into(),
+        name: "odd \"name\"".into(),
+    };
+    let output = cli(&fixture)
+        .run(&sql::page_statement(&relation, None, 10, 0), usize::MAX)
+        .unwrap();
+    let rows = &output.last().unwrap().rows;
+    assert_eq!(rows[0][0], Cell::Text("two\nlines".into()));
+    assert!(matches!(&rows[0][1], Cell::Nested(_)));
+    assert!(matches!(&rows[0][2], Cell::Nested(_)));
+}
+
+#[test]
+fn a_sorted_page_comes_in_order() {
+    let fixture = fixture();
+    let sort = Sort {
+        column: "stock".into(),
+        direction: SortDirection::Descending,
+    };
+    let output = cli(&fixture)
+        .run(
+            &sql::page_statement(&products(), Some(&sort), 5, 0),
+            usize::MAX,
+        )
+        .unwrap();
+    let set = output.last().unwrap();
+    let stocks: Vec<u64> = set
+        .rows
+        .iter()
+        .map(|row| set.cell(row, "stock").unwrap().as_unsigned().unwrap())
+        .collect();
+    assert_eq!(stocks.len(), 5);
+    assert!(
+        stocks.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{stocks:?}"
+    );
+}
+
+#[test]
+fn a_statement_that_writes_is_refused() {
+    let fixture = fixture();
+    for statement in [
+        "CREATE TABLE intruder(x INTEGER)",
+        "INSERT INTO products VALUES (999, 'x', 1, NULL)",
+        "DROP TABLE products",
+    ] {
+        match cli(&fixture).run(statement, usize::MAX) {
+            Err(QueryError::Database(message)) => {
+                assert!(message.contains("read-only"), "{statement}: {message}")
+            }
+            other => panic!("{statement} gave {other:?}"),
+        }
+    }
+    let count = cli(&fixture)
+        .run("SELECT count(*) AS n FROM products", usize::MAX)
+        .unwrap();
+    let set = count.last().unwrap();
+    assert_eq!(
+        set.cell(&set.rows[0], "n").unwrap().as_unsigned(),
+        Some(450)
+    );
+}
+
+#[test]
+fn the_file_system_is_out_of_reach() {
+    let fixture = fixture();
+    let target = fixture.folder().join("leak.csv");
+    let other = fixture.folder().join("other.duckdb");
+    for statement in [
+        format!("COPY products TO '{}'", target.display()),
+        format!("ATTACH '{}' AS other", other.display()),
+        format!("SELECT * FROM read_csv('{}')", fixture.path().display()),
+        "SET enable_external_access = true".to_string(),
+        ".shell touch shell-was-here".to_string(),
+    ] {
+        assert!(
+            cli(&fixture).run(&statement, usize::MAX).is_err(),
+            "{statement} ran"
+        );
+    }
+    assert!(!target.exists());
+    assert!(!other.exists());
+}
+
+#[test]
+fn the_row_limit_stops_a_huge_result_early() {
+    let fixture = fixture();
+    let started = Instant::now();
+    let output = cli(&fixture)
+        .run("SELECT * FROM range(100000000)", 5)
+        .unwrap();
+    assert!(output.truncated);
+    assert_eq!(output.last().unwrap().rows.len(), 5);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_database_error_carries_duckdbs_message() {
+    let fixture = fixture();
+    match cli(&fixture).run("SELECT * FROM nowhere", usize::MAX) {
+        Err(QueryError::Database(message)) => assert!(message.contains("nowhere"), "{message}"),
+        other => panic!("gave {other:?}"),
+    }
+}
+
+#[test]
+fn a_cancelled_query_reports_cancelled() {
+    let fixture = fixture();
+    let query = cli(&fixture)
+        .start("SELECT count(*) FROM range(100000000000) a", usize::MAX)
+        .unwrap();
+    let cancel = query.cancel_handle();
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        cancel.cancel();
+    });
+    assert_eq!(query.finish(), Err(QueryError::Cancelled));
+    canceller.join().unwrap();
+}
+
+#[test]
+fn a_missing_cli_says_how_to_name_one() {
+    let fixture = fixture();
+    let missing = DuckdbCli::new("/nonexistent/duckdb", fixture.path());
+    match missing.run("SELECT 1", usize::MAX) {
+        Err(QueryError::Launch(message)) => assert!(message.contains("--duckdb"), "{message}"),
+        other => panic!("gave {other:?}"),
+    }
+}
+
+#[test]
+fn the_runner_keeps_only_the_latest_query_of_a_slot() {
+    let fixture = fixture();
+    let mut runner = Runner::new(cli(&fixture));
+    runner.submit(
+        Slot::Query,
+        "SELECT count(*) FROM range(100000000000) a".into(),
+        usize::MAX,
+    );
+    runner.submit(Slot::Query, "SELECT 42 AS answer".into(), usize::MAX);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut completions = Vec::new();
+    while runner.any_running() && Instant::now() < deadline {
+        completions.extend(runner.poll());
+        thread::sleep(Duration::from_millis(10));
+    }
+    completions.extend(runner.poll());
+    assert_eq!(completions.len(), 1);
+    let output = completions.pop().unwrap().result.unwrap();
+    let set = output.last().unwrap();
+    assert_eq!(
+        set.cell(&set.rows[0], "answer").unwrap().as_unsigned(),
+        Some(42)
+    );
+}

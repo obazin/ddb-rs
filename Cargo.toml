@@ -1,0 +1,30 @@
+[package]
+name = "ddb-rs"
+description = "A read-only DuckDB explorer for the terminal, driving the duckdb CLI"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "ddb-rs"
+path = "src/main.rs"
+# The binary would collide with the library in cargo doc output.
+doc = false
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
+ratatui = "0.30.2"
+ratatui-textarea = "0.9.5"
+serde = "1.0.229"
+# `preserve_order`: a nested STRUCT keeps its field order. `arbitrary_precision`:
+# a BIGINT past 2^53 keeps every digit the CLI printed.
+serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }
+unicode-width = "0.2.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+lto = true
+strip = true
