@@ -5,8 +5,11 @@
 //! escapes its newlines, so a row never spans lines, and the parser reads the
 //! output line by line: it can stop at a row limit without reading the rest.
 //! A row object can repeat a key (`SELECT 1 AS a, 2 AS a`), so a row is read as
-//! an ordered list of pairs rather than a map.
+//! an ordered list of pairs rather than a map. A DOUBLE or FLOAT that is not
+//! finite prints bare as `NaN`, `Infinity` or `-Infinity`, which is not JSON:
+//! the parser quotes them before serde_json reads the row.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
@@ -156,24 +159,101 @@ impl OutputParser {
             self.output.truncated = true;
             return Ok(Flow::LimitReached);
         }
-        let pairs: RowPairs = serde_json::from_str(row_text).map_err(|error| {
+        let (json, non_finite) = quote_non_finite(row_text);
+        let pairs: RowPairs = serde_json::from_str(&json).map_err(|error| {
             format!("cannot read a row from the duckdb CLI ({error}): {row_text}")
         })?;
         if result_set.columns.is_empty() {
             result_set.columns = pairs.0.iter().map(|(name, _)| name.clone()).collect();
         }
-        result_set.rows.push(
-            pairs
-                .0
-                .into_iter()
-                .map(|(_, value)| Cell::from_value(value))
-                .collect(),
-        );
+        let mut cells: Vec<Cell> = pairs
+            .0
+            .into_iter()
+            .map(|(_, value)| Cell::from_value(value))
+            .collect();
+        for (position, token) in non_finite {
+            if let Some(cell) = cells.get_mut(position) {
+                *cell = Cell::Number(token.to_string());
+            }
+        }
+        result_set.rows.push(cells);
         Ok(Flow::Continue)
     }
 
     pub fn finish(self) -> QueryOutput {
         self.output
+    }
+}
+
+/// What the CLI prints bare for a DOUBLE or FLOAT that is not finite.
+/// `-Infinity` comes before `Infinity`, which it holds.
+const NON_FINITE: [&str; 3] = ["-Infinity", "Infinity", "NaN"];
+
+/// A row's text made JSON: each `NaN`, `Infinity` or `-Infinity` outside a
+/// string becomes a string. Also gives the positions of the pairs whose whole
+/// value was one, with the token, so that they read as numbers. Inside a list
+/// or a struct the token stays a string: a JSON value cannot hold it. A JSON
+/// column whose whole value is one of them reads as a number too.
+fn quote_non_finite(row_text: &str) -> (Cow<'_, str>, Vec<(usize, &'static str)>) {
+    if !row_text.contains("NaN") && !row_text.contains("Infinity") {
+        return (Cow::Borrowed(row_text), Vec::new());
+    }
+    let mut json = String::with_capacity(row_text.len() + 8);
+    let mut top_level = Vec::new();
+    let mut scanner = JsonScanner::default();
+    let mut rest = row_text;
+    while let Some(character) = rest.chars().next() {
+        let token = NON_FINITE
+            .into_iter()
+            .find(|token| !scanner.inside_string && rest.starts_with(token));
+        if let Some(token) = token {
+            if scanner.depth == 1 {
+                top_level.push((scanner.pair, token));
+            }
+            json.push('"');
+            json.push_str(token);
+            json.push('"');
+            rest = &rest[token.len()..];
+        } else {
+            scanner.read(character);
+            json.push(character);
+            rest = &rest[character.len_utf8()..];
+        }
+    }
+    (Cow::Owned(json), top_level)
+}
+
+/// Where a reader stands in a row's JSON: inside a string or not, how deep
+/// in objects and arrays, and which of the row's pairs it is in.
+#[derive(Debug, Default)]
+struct JsonScanner {
+    inside_string: bool,
+    /// The previous character was a backslash inside a string.
+    escaped: bool,
+    /// 1 inside the row object, more inside a value it holds.
+    depth: usize,
+    /// The row's pair being read, counted from 0.
+    pair: usize,
+}
+
+impl JsonScanner {
+    fn read(&mut self, character: char) {
+        if self.inside_string {
+            match character {
+                _ if self.escaped => self.escaped = false,
+                '\\' => self.escaped = true,
+                '"' => self.inside_string = false,
+                _ => {}
+            }
+            return;
+        }
+        match character {
+            '"' => self.inside_string = true,
+            '{' | '[' => self.depth += 1,
+            '}' | ']' => self.depth = self.depth.saturating_sub(1),
+            ',' if self.depth == 1 => self.pair += 1,
+            _ => {}
+        }
     }
 }
 
@@ -277,6 +357,29 @@ mod tests {
         parser.feed_line("[{\"a\":1},").unwrap();
         parser.feed_line("{\"a\":2}]").unwrap();
         assert!(!parser.finish().truncated);
+    }
+
+    #[test]
+    fn a_double_that_is_not_finite_reads_as_the_cli_printed_it() {
+        let output = parse_output(
+            "[{\"a\":NaN,\"b\":-Infinity,\"c\":Infinity,\"t\":\"say \\\"NaN\\\", Infinity\",\"l\":[NaN,1.5,-Infinity]}]\n",
+        )
+        .unwrap();
+        let row = &output.result_sets[0].rows[0];
+        assert_eq!(row[0], Cell::Number("NaN".into()));
+        assert_eq!(row[1], Cell::Number("-Infinity".into()));
+        assert_eq!(row[2], Cell::Number("Infinity".into()));
+        assert_eq!(row[3], Cell::Text("say \"NaN\", Infinity".into()));
+        assert_eq!(
+            row[4],
+            Cell::Nested(serde_json::json!(["NaN", 1.5, "-Infinity"]))
+        );
+        // A string ending in an escaped backslash closes at its quote.
+        let output = parse_output("[{\"t\":\"a\\\\\",\"d\":NaN}]\n").unwrap();
+        assert_eq!(
+            output.result_sets[0].rows[0],
+            [Cell::Text("a\\".into()), Cell::Number("NaN".into())]
+        );
     }
 
     #[test]

@@ -290,3 +290,38 @@ fn a_message_the_cli_prints_wins_over_a_row_cut_short() {
         ))
     );
 }
+
+#[test]
+fn a_double_that_is_not_finite_does_not_fail_its_result() {
+    let fixture = fixture();
+    let output = cli(&fixture)
+        .run(
+            "SELECT 'nan'::DOUBLE AS a, '-inf'::DOUBLE AS b, 'inf'::FLOAT AS c, 'NaN' AS t",
+            usize::MAX,
+        )
+        .unwrap();
+    assert_eq!(
+        output.result_sets[0].rows[0],
+        [
+            Cell::Number("NaN".into()),
+            Cell::Number("-Infinity".into()),
+            Cell::Number("Infinity".into()),
+            Cell::Text("NaN".into()),
+        ]
+    );
+    // Inside a list it reads as a string; a repeated column keeps its place.
+    let output = cli(&fixture)
+        .run(
+            "SELECT ['nan'::DOUBLE, 1.5] AS l, 'inf'::DOUBLE AS a, -('inf'::DOUBLE) AS a",
+            usize::MAX,
+        )
+        .unwrap();
+    assert_eq!(
+        output.result_sets[0].rows[0],
+        [
+            Cell::Nested(serde_json::json!(["NaN", 1.5])),
+            Cell::Number("Infinity".into()),
+            Cell::Number("-Infinity".into()),
+        ]
+    );
+}
