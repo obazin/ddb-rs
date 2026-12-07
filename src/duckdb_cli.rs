@@ -98,8 +98,15 @@ impl DuckdbCli {
                 QueryError::Launch(format!("cannot start the duckdb CLI ({executable}): {error}"))
             }
         })?;
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let mut stderr = child.stderr.take().expect("stderr is piped");
+        let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            // `command` pipes both, so this is a launch that went wrong: the
+            // process is stopped and reaped rather than left running unread.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(QueryError::Launch(
+                "the duckdb CLI started without its output pipes".to_string(),
+            ));
+        };
         // Read on its own thread, so a long error never fills the pipe while
         // the rows are being read.
         let stderr_reader = thread::spawn(move || {

@@ -151,7 +151,7 @@ impl OutputParser {
             .output
             .result_sets
             .last_mut()
-            .expect("a row belongs to the result set opened before it");
+            .ok_or_else(|| format!("a row from the duckdb CLI outside a result: {row_text}"))?;
         if result_set.rows.len() == self.row_limit {
             self.output.truncated = true;
             return Ok(Flow::LimitReached);
