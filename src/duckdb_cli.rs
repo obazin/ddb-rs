@@ -124,20 +124,6 @@ impl DuckdbCli {
     pub fn run(&self, sql: &str, row_limit: usize) -> Result<QueryOutput, QueryError> {
         self.start(sql, row_limit)?.finish()
     }
-
-    /// The CLI's version, as `duckdb -version` prints it: `v1.5.3 (…) hash`.
-    pub fn version(&self) -> Result<String, QueryError> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "`-version` opens no database, so it needs none of the read-only flags"
-        )]
-        let output = Command::new(&self.executable)
-            .arg("-version")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| QueryError::Launch(format!("cannot start the duckdb CLI: {error}")))?;
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    }
 }
 
 /// The most of the CLI's error message ddb-rs keeps.
