@@ -378,3 +378,22 @@ fn a_json_column_holding_a_value_that_is_not_finite_does_not_fail_its_result() {
         ]
     );
 }
+
+#[test]
+fn a_json_column_with_a_trailing_comma_does_not_fail_its_result() {
+    let fixture = fixture();
+    let output = cli(&fixture)
+        .run(
+            r#"SELECT '[1, ]'::JSON AS j, '{"a":1,}'::JSON AS k, '["x,]",]'::JSON AS s"#,
+            usize::MAX,
+        )
+        .unwrap();
+    assert_eq!(
+        output.result_sets[0].rows[0],
+        [
+            Cell::Nested(serde_json::json!([1])),
+            Cell::Nested(serde_json::json!({"a": 1})),
+            Cell::Nested(serde_json::json!(["x,]"])),
+        ]
+    );
+}

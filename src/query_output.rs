@@ -7,8 +7,9 @@
 //! A row object can repeat a key (`SELECT 1 AS a, 2 AS a`), so a row is read as
 //! an ordered list of pairs rather than a map. A DOUBLE or FLOAT that is not
 //! finite prints bare as `NaN`, `Infinity` or `-Infinity`, and a JSON column
-//! prints such a value as it was stored (`nan`, `-inf`): neither is JSON, so
-//! the parser quotes them before serde_json reads the row.
+//! prints such a value as it was stored (`nan`, `-inf`), as it does a trailing
+//! comma (`[1,]`): none of them is JSON, so the parser quotes the first and
+//! drops the last before serde_json reads the row.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -160,7 +161,7 @@ impl OutputParser {
             self.output.truncated = true;
             return Ok(Flow::LimitReached);
         }
-        let (json, non_finite) = quote_non_finite(row_text);
+        let (json, non_finite) = strict_json(row_text);
         let pairs: RowPairs = serde_json::from_str(&json).map_err(|error| {
             format!("cannot read a row from the duckdb CLI ({error}): {row_text}")
         })?;
@@ -191,17 +192,18 @@ impl OutputParser {
 /// `-Infinity`, and a JSON column as it was stored (`nan`, `-inf`, `INFINITY`).
 const NON_FINITE_SPELLINGS: [&str; 3] = ["nan", "inf", "infinity"];
 
-/// A row's text made JSON: each bare value that is not finite, outside a
-/// string, becomes a string. Also gives the positions of the pairs whose whole
-/// value was one, with its spelling, so that they read as numbers. Inside a
-/// list or a struct it stays a string: a JSON value cannot hold it. A JSON
-/// column whose whole value is one of them reads as a number too.
-fn quote_non_finite(row_text: &str) -> (Cow<'_, str>, Vec<(usize, &str)>) {
-    let may_hold_one = row_text
-        .as_bytes()
-        .windows(3)
-        .any(|window| window.eq_ignore_ascii_case(b"nan") || window.eq_ignore_ascii_case(b"inf"));
-    if !may_hold_one {
+/// The whitespace JSON allows between tokens.
+const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+
+/// A row's text made strict JSON, for serde_json. Outside strings, each bare
+/// value that is not finite becomes a string, and a trailing comma, which a
+/// JSON column keeps as it was stored (`[1,]`), is dropped. Also gives the
+/// positions of the pairs whose whole value was not finite, with its
+/// spelling, so that they read as numbers. Inside a list or a struct such a
+/// value stays a string: a JSON value cannot hold it. A JSON column whose
+/// whole value is one of them reads as a number too.
+fn strict_json(row_text: &str) -> (Cow<'_, str>, Vec<(usize, &str)>) {
+    if !may_need_rewriting(row_text) {
         return (Cow::Borrowed(row_text), Vec::new());
     }
     let mut json = String::with_capacity(row_text.len() + 8);
@@ -214,25 +216,47 @@ fn quote_non_finite(row_text: &str) -> (Cow<'_, str>, Vec<(usize, &str)>) {
         } else {
             bare_word(rest)
         };
-        if word.is_empty() {
-            scanner.read(character);
-            json.push(character);
-            rest = &rest[character.len_utf8()..];
+        if !word.is_empty() {
+            if is_non_finite(word) {
+                if scanner.depth == 1 {
+                    top_level.push((scanner.pair, word));
+                }
+                json.push('"');
+                json.push_str(word);
+                json.push('"');
+            } else {
+                json.push_str(word);
+            }
+            word.chars().for_each(|letter| scanner.read(letter));
+            rest = &rest[word.len()..];
             continue;
         }
-        if is_non_finite(word) {
-            if scanner.depth == 1 {
-                top_level.push((scanner.pair, word));
-            }
-            json.push('"');
-            json.push_str(word);
-            json.push('"');
-        } else {
-            json.push_str(word);
+        rest = &rest[character.len_utf8()..];
+        if !scanner.is_trailing_comma(character, rest) {
+            scanner.read(character);
+            json.push(character);
         }
-        rest = &rest[word.len()..];
     }
     (Cow::Owned(json), top_level)
+}
+
+/// Whether `row_text` can hold what [`strict_json`] rewrites: a cheap test,
+/// which text such as `information` or `"a,]"` also passes.
+fn may_need_rewriting(row_text: &str) -> bool {
+    let non_finite = row_text
+        .as_bytes()
+        .windows(3)
+        .any(|window| window.eq_ignore_ascii_case(b"nan") || window.eq_ignore_ascii_case(b"inf"));
+    non_finite
+        || row_text
+            .match_indices(',')
+            .any(|(index, _)| closes_next(&row_text[index + 1..]))
+}
+
+/// Whether `text`, past any whitespace, starts by closing a list or an object.
+fn closes_next(text: &str) -> bool {
+    text.trim_start_matches(JSON_WHITESPACE)
+        .starts_with([']', '}'])
 }
 
 /// The bare word `text` starts with, outside a string: ASCII letters, after a
@@ -258,7 +282,8 @@ fn is_non_finite(word: &str) -> bool {
 }
 
 /// Where a reader stands in a row's JSON: inside a string or not, how deep
-/// in objects and arrays, and which of the row's pairs it is in.
+/// in objects and arrays, which of the row's pairs it is in, and whether a
+/// value has just ended.
 #[derive(Debug, Default)]
 struct JsonScanner {
     inside_string: bool,
@@ -268,26 +293,55 @@ struct JsonScanner {
     depth: usize,
     /// The row's pair being read, counted from 0.
     pair: usize,
+    /// The last token outside a string ended a value, so a comma may follow
+    /// it; false after `[`, `{`, `,` and `:`.
+    after_value: bool,
 }
 
 impl JsonScanner {
     fn read(&mut self, character: char) {
         if self.inside_string {
-            match character {
-                _ if self.escaped => self.escaped = false,
-                '\\' => self.escaped = true,
-                '"' => self.inside_string = false,
-                _ => {}
-            }
+            self.read_inside_string(character);
             return;
         }
         match character {
             '"' => self.inside_string = true,
-            '{' | '[' => self.depth += 1,
-            '}' | ']' => self.depth = self.depth.saturating_sub(1),
-            ',' if self.depth == 1 => self.pair += 1,
+            '{' | '[' => {
+                self.depth += 1;
+                self.after_value = false;
+            }
+            '}' | ']' => {
+                self.depth = self.depth.saturating_sub(1);
+                self.after_value = true;
+            }
+            ',' => {
+                if self.depth == 1 {
+                    self.pair += 1;
+                }
+                self.after_value = false;
+            }
+            ':' => self.after_value = false,
+            _ if JSON_WHITESPACE.contains(&character) => {}
+            _ => self.after_value = true,
+        }
+    }
+
+    fn read_inside_string(&mut self, character: char) {
+        match character {
+            _ if self.escaped => self.escaped = false,
+            '\\' => self.escaped = true,
+            '"' => {
+                self.inside_string = false;
+                self.after_value = true;
+            }
             _ => {}
         }
+    }
+
+    /// Whether `character`, followed by `rest`, is a comma after a value with
+    /// only a closing bracket or brace after it: `[1,]`, not `[,]`.
+    fn is_trailing_comma(&self, character: char, rest: &str) -> bool {
+        character == ',' && !self.inside_string && self.after_value && closes_next(rest)
     }
 }
 
@@ -435,6 +489,23 @@ mod tests {
         let untouched = parse_output("[{\"e\":1e5}]\n").unwrap();
         assert_eq!(row[3], untouched.result_sets[0].rows[0][0]);
         assert_eq!(row[4], Cell::Null);
+    }
+
+    #[test]
+    fn a_json_column_with_trailing_commas_reads() {
+        let output =
+            parse_output("[{\"j\":[[1,],{\"b\":[2, ],},],\"s\":\"x,]\",\"k\":[inf,]}]\n").unwrap();
+        let row = &output.result_sets[0].rows[0];
+        assert_eq!(row[0], Cell::Nested(serde_json::json!([[1], {"b": [2]}])));
+        assert_eq!(row[1], Cell::Text("x,]".into()));
+        assert_eq!(row[2], Cell::Nested(serde_json::json!(["inf"])));
+    }
+
+    #[test]
+    fn a_comma_without_a_value_before_it_is_still_an_error() {
+        assert!(parse_output("[{\"a\":[,]}]\n").is_err());
+        assert!(parse_output("[{\"a\":[1,,]}]\n").is_err());
+        assert!(parse_output("[{\"a\":{\"b\":,}}]\n").is_err());
     }
 
     #[test]
