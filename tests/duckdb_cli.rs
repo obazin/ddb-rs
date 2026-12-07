@@ -450,3 +450,23 @@ fn a_json_column_holding_newlines_does_not_fail_its_result() {
         ]
     );
 }
+
+#[test]
+fn a_row_of_exactly_the_longest_length_reads_and_one_byte_more_does_not() {
+    let fixture = fixture();
+    // `{"t":"…"}`: the row's own text, without the `[` and `]` around it.
+    let longest = ddb_rs::query_output::MAX_ROW_BYTES - "{\"t\":\"\"}".len();
+    let statement = |length: usize| format!("SELECT repeat('a', {length}) AS t");
+    let output = cli(&fixture).run(&statement(longest), usize::MAX);
+    assert!(
+        output.is_ok(),
+        "{:?}",
+        output.map(|output| output.result_sets.len())
+    );
+    let refused = cli(&fixture).run(&statement(longest + 1), usize::MAX);
+    assert!(
+        matches!(&refused, Err(QueryError::Output(message)) if message.contains("16 MiB")),
+        "{:?}",
+        refused.map(|output| output.result_sets.len())
+    );
+}

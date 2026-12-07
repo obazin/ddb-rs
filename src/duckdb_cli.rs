@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::query_output::{Flow, MAX_ROW_BYTES, OutputParser, QueryOutput};
+use crate::query_output::{Flow, MAX_ROW_BYTES, OutputParser, QueryOutput, row_too_long};
 
 /// Why a query gave no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,9 +143,14 @@ impl DuckdbCli {
 /// The most of the CLI's error message ddb-rs keeps.
 const MAX_MESSAGE_BYTES: usize = 64 << 10;
 
+/// The longest line of output ddb-rs reads: a row of [`MAX_ROW_BYTES`] and
+/// what frames it on its line, a `[` before it, a `,` or `]` and a `\r`
+/// after it, so that the parser's count of the row alone decides.
+const MAX_LINE_BYTES: usize = MAX_ROW_BYTES + 3;
+
 /// Reads the next line of the CLI's output into `buffer`, without its line
 /// end; `None` at the end of the output. It reads no more than
-/// [`MAX_ROW_BYTES`] of a line: past that, or on a byte that is not UTF-8,
+/// [`MAX_LINE_BYTES`] of a line: past that, or on a byte that is not UTF-8,
 /// the line is an error.
 fn read_line<'buffer>(
     reader: &mut impl BufRead,
@@ -153,7 +158,7 @@ fn read_line<'buffer>(
 ) -> Result<Option<&'buffer str>, String> {
     buffer.clear();
     let read = reader
-        .take(MAX_ROW_BYTES as u64 + 1)
+        .take(MAX_LINE_BYTES as u64 + 1)
         .read_until(b'\n', buffer)
         .map_err(|error| format!("cannot read the duckdb CLI's output: {error}"))?;
     if read == 0 {
@@ -161,11 +166,8 @@ fn read_line<'buffer>(
     }
     if buffer.last() == Some(&b'\n') {
         buffer.pop();
-    } else if buffer.len() > MAX_ROW_BYTES {
-        return Err(format!(
-            "a row of the result is longer than the {} MiB ddb-rs reads: select fewer or shorter columns",
-            MAX_ROW_BYTES >> 20
-        ));
+    } else if buffer.len() > MAX_LINE_BYTES {
+        return Err(row_too_long());
     }
     std::str::from_utf8(buffer)
         .map(Some)
@@ -371,17 +373,17 @@ mod tests {
     }
 
     #[test]
-    fn a_row_of_exactly_the_longest_length_still_reads() {
-        let mut text = vec![b'a'; MAX_ROW_BYTES];
+    fn a_line_of_exactly_the_longest_length_still_reads() {
+        let mut text = vec![b'a'; MAX_LINE_BYTES];
         text.extend_from_slice(b"\nnext");
         let mut reader = io::Cursor::new(text);
         let mut buffer = Vec::new();
         let line = read_line(&mut reader, &mut buffer).unwrap().unwrap();
-        assert_eq!(line.len(), MAX_ROW_BYTES);
+        assert_eq!(line.len(), MAX_LINE_BYTES);
         assert_eq!(read_line(&mut reader, &mut buffer), Ok(Some("next")));
         assert_eq!(read_line(&mut reader, &mut buffer), Ok(None));
 
-        let mut reader = io::Cursor::new(vec![b'a'; MAX_ROW_BYTES + 1]);
+        let mut reader = io::Cursor::new(vec![b'a'; MAX_LINE_BYTES + 1]);
         assert!(read_line(&mut reader, &mut buffer).is_err());
     }
 
